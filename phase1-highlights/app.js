@@ -17,6 +17,7 @@ import { createRecognizer, MODELS } from '../phase0-speech/speech.js';
 import { normalizeWords, syncCheck, rmsDb } from '../phase0-speech/captions.js';
 import { analyzeVideo, normalizeSettings } from './analyze.js';
 import { loudnessFromPcm } from './loudness.js';
+import { sampleVideo, summarize } from './scenes.js';
 import { checkClips } from './checks.js';
 import { planChunks, checkpointKey, transcribeChunked } from './asr-chunks.js';
 import { clipWindow, buildClipCaptions, exportArgs, parseProbe, judgeOutput, progressFromLog, safeFileName, runExportQueue, captionVisibility, BAND, VF_BASE, OUT_W, OUT_H } from './export.js';
@@ -34,6 +35,7 @@ const STEPS = [
   ['source', 'Open your video', 2],
   ['audio', 'Extract the audio', 6],
   ['loud', 'Measure loudness', 2],
+  ['scenes', 'Look for scene changes', 5],
   ['model', 'Load the speech model', 22],
   ['asr', 'Recognize your speech', 40],
   ['analyze', 'Find and rank highlights', 4],
@@ -275,39 +277,46 @@ async function stepAsr() {
   const approx = r.timing === 'phrase';
   return { status: approx ? 'warn' : 'ok', note: (approx ? '! word times are estimated from phrase times\n' : '') + run.words.length + ' words · ' + partsNote + ' · ' + sec(r.ms) + ' of recognition' + (rtf ? ' (' + rtf.toFixed(2) + '× real-time)' : '') + '\n“' + run.words.slice(0, 18).map((x) => x.w).join(' ') + (run.words.length > 18 ? ' …' : '') + '”' };
 }
+/* Scene detection from the real picture (scenes.js): a few small frames, strict limits, never fatal. The result says exactly what happened. */
+async function stepScenes() {
+  const o = run.opts, T = window.__CLIPGEN_TEST__ || {};
+  if (!o.useScenes) {
+    run.scene = summarize('skipped', { reason: 'you turned it off' });
+    run.rec.scene = { status: run.scene.status, ran: false };
+    return { status: 'warn', note: 'skipped — you turned it off. The picture is not used.' };
+  }
+  const url = URL.createObjectURL(o.file);
+  try {
+    run.scene = await sampleVideo({
+      url, start: o.start, duration: run.dur, limits: T.sceneLimits,
+      onProgress: (f, t) => { run.frac = f; run.label = t; }, isCancelled: () => run.cancelled
+    }, T.sceneEnv);
+  } finally { try { URL.revokeObjectURL(url); } catch (_) { /* ignore */ } }
+  if (run.cancelled) throw new Error('Cancelled');
+  const sc = run.scene;
+  run.rec.scene = { status: sc.status, ran: sc.ran, samples: sc.samples, planned: sc.planned, stepSec: sc.stepSec, coveredSec: sc.coveredSec, cuts: sc.cuts, ms: sc.ms, reason: sc.reason };
+  addLog('[scenes] ' + sc.text);
+  return { status: sc.status === 'ok' ? 'ok' : 'warn', note: (sc.status === 'ok' ? '' : '! ') + sc.text };
+}
 async function stepAnalyze() {
   const o = run.opts;
   const settings = normalizeSettings({ numClips: o.numClips, minDuration: o.minLen, maxDuration: o.maxLen, intensity: o.intensity, platform: 'custom' }, run.dur);
   run.settings = settings;
-  const input = { words: run.words, loudness: run.loud, scenes: [], duration: run.dur };
-  // Attempt 1: exactly what the user asked for. If nothing qualifies, relax step by step and SAY so (never silently).
-  const attempts = [{ settings, label: null }];
-  if (settings.intensity !== 'aggressive') attempts.push({ settings: Object.assign({}, settings, { intensity: 'aggressive' }), label: 'more permissive score threshold' });
-  const shorter = Math.max(3, Math.round(settings.minDuration / 3));
-  if (shorter < settings.minDuration) attempts.push({ settings: Object.assign({}, settings, { intensity: 'aggressive', minDuration: shorter }), label: 'shorter minimum clip length (' + shorter + ' s) and a more permissive score threshold' });
-  let res = null;
-  run.lowConfidence = false; run.relaxed = null;
-  for (const at of attempts) {
-    res = analyzeVideo(Object.assign({ settings: at.settings }, input));
-    if (res.clips.length) { if (at.label) { run.lowConfidence = true; run.relaxed = at.label; run.settings = at.settings; } break; }
-  }
-  // Fewer clips than requested? Say so, and offer the next-best moments from a more permissive pass, clearly labelled weaker.
-  run.weak = [];
-  const want = run.opts.numClips;
-  if (res.clips.length && res.clips.length < want && run.settings.intensity !== 'aggressive') {
-    const more = analyzeVideo(Object.assign({ settings: Object.assign({}, run.settings, { intensity: 'aggressive', numClips: want }) }, input));
-    const picks = more.clips.filter((c) => res.clips.every((h) => c.end <= h.start - 1 || c.start >= h.end + 1)).slice(0, want - res.clips.length);
-    run.weak = picks.map((c, k) => Object.assign({}, c, { weak: true, id: 'w' + (k + 1), rank: res.clips.length + k + 1 }));
-  }
-  run.shortfall = res.clips.length < want ? { found: res.clips.length, weak: run.weak.length, asked: want } : null;
+  // Scene cuts are passed only if scene detection really ran. The settings are used exactly as chosen: nothing is relaxed to reach the requested count.
+  const cuts = run.scene && run.scene.ran ? run.scene.cuts : [];
+  const res = analyzeVideo({ words: run.words, loudness: run.loud, scenes: cuts, duration: run.dur, settings });
+  const want = o.numClips;
   run.analysis = res;
-  run.clips = res.clips;
+  run.clips = res.clips;                                  // strong highlights (or, with no transcript, loudness-only guesses)
+  run.weak = res.weak || [];                              // weaker candidates, kept apart and labelled
   run.all = res.clips.concat(run.weak);
-  run.rec.analysis = { weakClips: run.weak.length, asked: want, mode: res.mode, clips: res.clips.length, lowConfidence: run.lowConfidence, relaxed: run.relaxed, stats: res.stats, settings: run.settings };
-  if (!res.clips.length) return { status: 'warn', note: '! no moment qualified as a highlight (' + (res.stats.note || 'scores were below the threshold even on “More clips”') + ')' };
-  const notes = [res.clips.length + ' clip(s) · mode: ' + (res.mode === 'transcript' ? 'speech + loudness' : 'loudness only (no usable transcript)')];
-  if (run.lowConfidence) notes.push('! nothing qualified with your settings, so I relaxed them: ' + run.relaxed);
-  return { status: (run.lowConfidence || res.mode !== 'transcript') ? 'warn' : 'ok', note: notes.join('\n') };
+  run.shortfall = res.clips.length < want ? { found: res.clips.length, weak: run.weak.length, asked: want } : null;
+  run.rec.analysis = { weakClips: run.weak.length, asked: want, mode: res.mode, clips: res.clips.length, tier: res.clips[0] ? res.clips[0].tier : null, stats: res.stats, settings: run.settings, scenesPassed: cuts.length };
+  if (!res.clips.length) return { status: 'warn', note: '! no strong highlights found' + (run.weak.length ? ' (' + run.weak.length + ' weaker candidate(s) listed separately)' : '') + '\n' + ((res.stats.why && res.stats.why[0]) || res.stats.note || '') };
+  const loudOnly = res.mode !== 'transcript';
+  const notes = [res.clips.length + (loudOnly ? ' loudness-only guess(es)' : ' strong clip(s)') + (run.weak.length ? ' + ' + run.weak.length + ' weaker' : '') + ' · mode: ' + (loudOnly ? 'loudness only (no usable transcript)' : 'speech + loudness' + (cuts.length ? ' + scene cuts' : ''))];
+  if (run.shortfall) notes.push('only ' + res.clips.length + ' of ' + want + ' met the quality bar; the list was not padded');
+  return { status: loudOnly ? 'warn' : 'ok', note: notes.join('\n') };
 }
 async function stepVerify() {
   const chk = run.check = checkClips(run.all, run.words, run.dur);
@@ -337,19 +346,29 @@ function drawWave() {
 }
 function renderClips() {
   const cols = ['#8b7bff', '#2fd4f0', '#38d39f', '#ffc857', '#ff8fb1', '#9ad0ff'];
-  const head = (run.shortfall ? '<p class="note"><b>' + run.shortfall.found + ' of ' + run.shortfall.asked + ' requested clips</b> scored above the cutoff for a real highlight in this part of the video' + (run.weak.length ? '. ' + run.weak.length + ' weaker moment(s) from a more permissive pass are listed after them, labelled “weaker”.' : ', and no other non-overlapping moment of the requested length was available. Try “More clips”, a longer part of the video, or a shorter minimum clip length.') + '</p>' : '');
-  $('#clips').innerHTML = head + run.all.map((c, k) =>
-    '<div class="clip" style="border-left:4px solid ' + cols[k % cols.length] + '">' +
-      '<label class="pick"><input type="checkbox" id="pick_' + k + '" data-pick="' + k + '"' + (c.weak ? '' : ' checked') + '> Export this clip</label>' +
-      '<div class="top"><span class="ti">#' + c.rank + (c.weak ? ' (weaker) ' : '') + ' · ' + esc(c.title) + '</span><span class="sc">' + Math.round(c.score) + '</span></div>' +
-      '<div class="note" style="margin:0">' + clock(c.start + run.opts.start) + ' – ' + clock(c.end + run.opts.start) + ' in your video (' + (c.start + run.opts.start).toFixed(1) + '–' + (c.end + run.opts.start).toFixed(1) + ' s) · ' + c.duration.toFixed(1) + ' s · highlight score (heuristic)</div>' +
+  const loudOnly = run.analysis && run.analysis.mode !== 'transcript';
+  const heads = {
+    strong: '<h3>Strong highlights</h3><p class="note">Each has real evidence (wording, delivery or scene changes), starts and ends on a full sentence and a pause, and is a focused moment.' + (run.shortfall ? ' <b>You asked for ' + run.shortfall.asked + '; only ' + run.shortfall.found + ' met this bar.</b> The list was not padded with weaker clips.' : '') + '</p>',
+    'loudness-only': '<h3>Loudness-only guesses</h3><p class="note">There is no usable transcript, so these are only the parts with sound activity. Nothing is known about what is said or shown. They are guesses, not highlights.</p>',
+    weak: '<h3>Weaker candidates (not recommended)</h3><p class="note">Some evidence, but each failed a quality check (see its ⚠ notes). They are listed only so you can judge for yourself, and are not ticked for export.</p>'
+  };
+  let lastTier = null;
+  $('#clips').innerHTML = run.all.map((c, k) => {
+    const head = c.tier !== lastTier ? heads[c.tier] || '' : ''; lastTier = c.tier;
+    const weak = c.tier === 'weak';
+    return head +
+    '<div class="clip' + (weak ? ' weakclip' : '') + '" style="border-left:4px solid ' + (weak ? '#7a809a' : cols[k % cols.length]) + '">' +
+      '<label class="pick"><input type="checkbox" id="pick_' + k + '" data-pick="' + k + '"' + (weak ? '' : ' checked') + '> Export this clip</label>' +
+      '<div class="top"><span class="ti">#' + c.rank + (weak ? ' (weaker) ' : loudOnly ? ' (guess) ' : ' ') + '· ' + esc(c.title) + '</span><span class="sc">' + Math.round(c.score) + '</span></div>' +
+      '<div class="note" style="margin:0">' + clock(c.start + run.opts.start) + ' – ' + clock(c.end + run.opts.start) + ' in your video (' + (c.start + run.opts.start).toFixed(1) + '–' + (c.end + run.opts.start).toFixed(1) + ' s) · ' + c.duration.toFixed(1) + ' s · score is a heuristic, not a judgement</div>' +
       '<div>' + c.categories.map((t) => '<span class="tag">' + esc(t) + '</span>').join('') + '</div>' +
       '<ul>' + c.reasons.map((r) => '<li>' + esc(r) + '</li>').join('') + '</ul>' +
       (c.caveats && c.caveats.length ? '<ul class="warnl">' + c.caveats.map((r) => '<li>⚠ ' + esc(r) + '</li>').join('') + '</ul>' : '') +
       (c.transcript ? '<div class="tx">“' + esc(c.transcript) + '”</div>' : '<div class="note">No transcript for this clip (loudness only).</div>') +
       '<button class="btn small" data-play="' + k + '">▶ Preview</button>' +
       '<div class="xstat" id="x_' + k + '"></div>' +
-    '</div>').join('');
+    '</div>';
+  }).join('');
   document.querySelectorAll('[data-play]').forEach((b) => b.addEventListener('click', () => playClip(Number(b.dataset.play))));
   document.querySelectorAll('[data-pick]').forEach((b) => b.addEventListener('change', syncExportUi));
   initExport();
@@ -365,31 +384,37 @@ function playClip(k) {
   if (vid.getAttribute('src') !== st.videoUrl) { vid.src = st.videoUrl; vid.addEventListener('loadedmetadata', go, { once: true }); vid.load(); } else go();
   vid.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
 }
+function sceneLine() { return run.scene ? 'Scene detection ' + run.scene.text + '.' : 'Scene detection did not run.'; }
 function verdictFor(ok, err) {
   if (!ok) return { kind: 'bad', title: 'NOT FINISHED', body: err || 'The run did not finish.' };
-  if (!run.clips.length) return { kind: 'bad', title: 'No highlights found', body: 'Nothing in this part of the video scored as a highlight, even on “More clips”. Try a longer part, a video with more speech, or “More clips”.' };
+  const why = (run.analysis.stats.why || []).slice();
+  if (!run.clips.length) {
+    return { kind: 'bad', title: 'No strong highlights found', body: why.join('\n') + '\n' + sceneLine() + (run.weak.length ? '\n' + run.weak.length + ' weaker candidate(s) are listed below. They failed a quality check, so treat them as maybes, not highlights.' : '\nNothing is listed because forcing weak clips would not help you. Try a longer part of the video, or a video with more varied speech.') };
+  }
   const issues = [];
   if (!run.check.ok) issues.push('Some automatic checks failed: ' + run.check.problems.slice(0, 3).join('; '));
-  if (run.analysis.mode !== 'transcript') issues.push('No usable transcript, so these picks use loudness only.');
-  if (run.lowConfidence) issues.push('Nothing qualified with your settings, so they were relaxed (' + run.relaxed + '). Treat these as weak candidates.');
+  if (run.analysis.mode !== 'transcript') issues.push('No usable transcript, so these are loudness-only guesses. Nothing is known about what is said.');
+  if (run.shortfall) issues.push('You asked for ' + run.shortfall.asked + '; only ' + run.shortfall.found + ' met the quality bar, so the list was not padded.' + (run.weak.length ? ' ' + run.weak.length + ' weaker candidate(s) are listed separately.' : ''));
   const warned = run.clips.filter((c) => c.caveats && c.caveats.length).length;
-  if (warned) issues.push(warned + ' of the clips carry a ⚠ warning (possible mid-sentence cut or unreliable transcript) — see the cards.');
+  if (warned) issues.push(warned + ' of the clips carry a ⚠ warning — see the cards.');
   if (run.sync && run.sync.onSpeech !== null && run.sync.onSpeech < 0.6) issues.push('Only ' + Math.round(run.sync.onSpeech * 100) + '% of word times line up with audible sound.');
-  if (issues.length) return { kind: 'warn', title: run.clips.length + (run.shortfall ? ' of ' + run.shortfall.asked : '') + ' highlight(s) found, with caveats', body: issues.join('\n') + '\nScores are heuristics — preview each clip and judge it yourself.' };
-  return { kind: 'ok', title: run.clips.length + (run.shortfall ? ' of ' + run.shortfall.asked : '') + ' highlight(s) found' + (run.weak.length ? ' (+' + run.weak.length + ' weaker)' : ''), body: 'Automatic checks passed (clips are well-formed and cut between words). Whether they are GOOD highlights is your call — preview them and answer the box below.' };
+  issues.push(sceneLine());
+  const loudOnly = run.analysis.mode !== 'transcript';
+  const title = run.clips.length + (loudOnly ? ' loudness-only guess(es)' : ' strong highlight(s)') + ' found';
+  return { kind: loudOnly || run.shortfall || warned || !run.check.ok ? 'warn' : 'ok', title, body: issues.join('\n') + '\nScores are heuristics. Preview each clip and judge it yourself.' };
 }
 function showResult(ok, errMsg) {
   $('#resultCard').classList.remove('hidden');
   const v = verdictFor(ok, errMsg);
   banner($('#verdict'), v.kind, v.title, v.body);
   $('#vid').classList.add('hidden');
-  if (ok && run.clips.length) { drawWave(); renderClips(); $('#wave').classList.remove('hidden'); }
+  if (ok && run.all.length) { drawWave(); renderClips(); $('#wave').classList.remove('hidden'); }
   else { $('#clips').innerHTML = ''; $('#wave').classList.add('hidden'); $('#exportBar').classList.add('hidden'); $('#exportCheck').classList.add('hidden'); }
   const m = [];
   const row = (k, val) => m.push('<tr><td>' + esc(k) + '</td><td>' + esc(val) + '</td></tr>');
   if (run.rec.model) row('Speech model', run.rec.model.id + ' · ' + run.rec.model.lib);
   if (run.rec.asr) row('Recognition', run.rec.asr.words + ' words · ' + sec(run.rec.asr.ms) + ' · ' + ((run.dur * 1000) / run.rec.asr.ms).toFixed(2) + '× real-time');
-  row('Scene detection', 'not run in this version — no scene-cut claims are made');
+  row('Scene detection', run.scene ? run.scene.text : 'not run (stopped before this step)');
   if (run.rec.analysis) row('Analysis mode', run.rec.analysis.mode + ' · ' + run.rec.analysis.stats.candidates + ' candidates');
   if (run.sync && run.sync.onSpeech !== null) row('Words on audible sound', Math.round(run.sync.onSpeech * 100) + '%');
   const last = run.mem[run.mem.length - 1];
@@ -412,10 +437,12 @@ function buildReport(ok, errMsg) {
   if (r.asrFailure) L.push('ASR FAILURE: stopped in part ' + (r.asrFailure.failedPart + 1) + ' of ' + r.asrFailure.partsTotal + ' · parts saved ' + r.asrFailure.partsDone);
   L.push('VIDEO ENGINE RELEASED BEFORE SPEECH: ' + (r.engineReleasedBeforeSpeech ? 'yes' : 'no') + ' · page in background during run: ' + (flag.hiddenCount || 0) + '× / ' + Math.round((flag.hiddenMs || 0) / 1000) + ' s');
   if (run.words && run.words.length) L.push('TRANSCRIPT: ' + run.words.map((x) => x.w).join(' ').slice(0, 1200));
-  if (r.analysis) L.push('ANALYSIS: mode=' + r.analysis.mode + ' lowConfidence=' + r.analysis.lowConfidence + ' stats=' + JSON.stringify(r.analysis.stats));
-  L.push('SCENE DETECTION: not run (analysis stats scenes=' + (run.rec.analysis ? run.rec.analysis.stats.scenes : 'n/a') + '); per-word recognizer confidence: not provided by this recognizer');
-  if (run.shortfall) L.push('SHORTFALL: asked ' + run.shortfall.asked + ', ' + run.shortfall.found + ' above the cutoff, ' + run.shortfall.weak + ' weaker shown');
-  if (run.all) for (const c of run.all) L.push((c.weak ? 'WEAKER CLIP #' : 'CLIP #') + c.rank + ' ' + c.start.toFixed(1) + '–' + c.end.toFixed(1) + ' s (video ' + clock(c.start + run.opts.start) + '–' + clock(c.end + run.opts.start) + ') score ' + c.score + ' [' + c.categories.join(', ') + '] FULL TEXT: “' + (c.transcript || '') + '” reasons: ' + c.reasons.join(' | ') + (c.caveats && c.caveats.length ? ' CAVEATS: ' + c.caveats.join(' | ') : '') + ' reliability=' + (c.signals.reliability !== undefined ? c.signals.reliability : 'n/a'));
+  if (r.analysis) L.push('ANALYSIS: mode=' + r.analysis.mode + ' strong/loudness-only=' + r.analysis.clips + ' weaker=' + r.analysis.weakClips + ' asked=' + r.analysis.asked + ' scene cuts passed to scoring=' + r.analysis.scenesPassed + ' stats=' + JSON.stringify(r.analysis.stats));
+  if (r.analysis && r.analysis.stats.evidence) L.push('EVIDENCE: ' + JSON.stringify(r.analysis.stats.evidence));
+  if (run.analysis && run.analysis.stats.why && run.analysis.stats.why.length) L.push('WHY NO STRONG HIGHLIGHT: ' + run.analysis.stats.why.join(' | '));
+  L.push('SCENE DETECTION: ' + (run.scene ? run.scene.text : 'did not run (the run stopped before this step)') + (run.scene && run.scene.ran ? ' · step ' + run.scene.stepSec + ' s · ' + run.scene.ms + ' ms · cuts at ' + (run.scene.cuts.length ? run.scene.cuts.slice(0, 40).join(', ') + ' s' : 'none') : '') + '; it only notices that the picture changed, it does not understand it. Per-word recognizer confidence: not provided by this recognizer (none is invented).');
+  if (run.shortfall) L.push('SHORTFALL: asked ' + run.shortfall.asked + ', ' + run.shortfall.found + ' met the quality bar, ' + run.shortfall.weak + ' weaker candidate(s) listed separately; the list was not padded');
+  if (run.all) for (const c of run.all) L.push((c.tier === 'weak' ? 'WEAKER CLIP #' : c.tier === 'loudness-only' ? 'LOUDNESS-ONLY GUESS #' : 'STRONG CLIP #') + c.rank + ' ' + c.start.toFixed(1) + '–' + c.end.toFixed(1) + ' s (video ' + clock(c.start + run.opts.start) + '–' + clock(c.end + run.opts.start) + ') score ' + c.score + ' [' + c.categories.join(', ') + '] FULL TEXT: “' + (c.transcript || '') + '” reasons: ' + c.reasons.join(' | ') + (c.caveats && c.caveats.length ? ' CAVEATS: ' + c.caveats.join(' | ') : '') + ' reliability=' + (c.signals.reliability !== undefined ? c.signals.reliability : 'n/a'));
   if (run.exp) {
     const rows = run.all.map((c) => [c, run.exp.items[c.id]]).filter(([, it]) => it.state !== 'idle');
     if (rows.length) {
@@ -691,7 +718,8 @@ async function start() {
   const num = (id, d, a, b) => { const v = Number($('#' + id).value); return Number.isFinite(v) ? clamp(v, a, b) : d; };
   const opts = {
     file, model: $('#model').value, start: num('startSec', 0, 0, 100000), len: num('lenSec', 60, 5, MAX_WINDOW),
-    numClips: Math.round(num('numClips', 3, 1, 10)), minLen: num('minLen', 10, 5, 120), maxLen: num('maxLen', 30, 8, 180), intensity: $('#intensity').value
+    numClips: Math.round(num('numClips', 3, 1, 10)), minLen: num('minLen', 10, 5, 120), maxLen: num('maxLen', 30, 8, 180), intensity: $('#intensity').value,
+    useScenes: !!($('#useScenes') && $('#useScenes').checked)
   };
   revokeExportUrls();                       // clips exported from an earlier analysis are released
   if (st.videoUrl) { try { URL.revokeObjectURL(st.videoUrl); } catch (_) { /* ignore */ } st.videoUrl = null; $('#vid').removeAttribute('src'); }
@@ -711,6 +739,7 @@ async function start() {
     await doStep('source', stepSource);
     await doStep('audio', stepAudio);
     await doStep('loud', stepLoud);
+    await doStep('scenes', stepScenes);
     await doStep('model', stepModel);
     await doStep('asr', stepAsr);
     await doStep('analyze', stepAnalyze);
@@ -781,6 +810,7 @@ function showRecovery() {
   else lines.push('The page was in front and stopped without warning, so Safari most likely ran out of memory. Close other apps and tabs and try again.');
   const ck = ckptStore.load(); const saved = ck && ck.results ? Object.keys(ck.results).length : 0;
   if (f.step === 'export') lines.push('Clips you had already downloaded are safe in Files. To export again: choose the same video, tap Find highlights (speech is recognized again, about a minute), then export ONE clip at a time and close other apps and tabs first.');
+  else if (f.step === 'scenes') lines.push('Looking at the picture for scene changes was the step that stopped. Untick “Look at the picture for scene changes” and run again: speech and loudness work without it' + (saved ? ', and the ' + saved + ' saved speech part(s) are reused' : '') + '.');
   else if (saved) lines.push(saved + ' speech part(s) were saved. Choose the same video again with the same settings and tap Find highlights — those parts are reused, so it continues instead of starting over.');
   else lines.push('Nothing was saved yet. Choose your video again and tap Find highlights.');
   if (f.start !== undefined && !$('#startSec').value) { /* defaults stay */ }

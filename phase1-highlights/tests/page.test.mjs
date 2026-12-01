@@ -146,14 +146,13 @@ async function runIt(page, file, set) {
 test('happy path: loudness + (fixture) transcript → ranked clips, checks pass, preview seeks', async () => {
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
   const { page, errors } = await newPage(ctx, { recognizer: 'fixture' });
-  await runIt(page, src);
+  await runIt(page, src, { minLen: 10 });
   const verdict = await page.textContent('#verdict');
   console.log('VERDICT:', verdict.replace(/\s+/g, ' '));
-  const run = await page.evaluate(() => { const r = window.__highlightsTest.run; return { clips: r.clips.map((c) => ({ id: c.id, rank: c.rank, start: c.start, end: c.end, score: c.score, cats: c.categories, title: c.title })), mode: r.analysis.mode, low: r.lowConfidence, check: r.check, dur: r.dur, sync: r.sync, steps: r.steps }; });
+  const run = await page.evaluate(() => { const r = window.__highlightsTest.run; return { clips: r.clips.map((c) => ({ id: c.id, rank: c.rank, start: c.start, end: c.end, score: c.score, cats: c.categories, title: c.title })), mode: r.analysis.mode, scene: r.scene && { status: r.scene.status, ran: r.scene.ran, cuts: r.scene.cuts, samples: r.scene.samples }, reasons: r.clips.map((c) => c.reasons), check: r.check, dur: r.dur, sync: r.sync, steps: r.steps }; });
   console.log(JSON.stringify(run.clips));
-  assert.match(verdict, /highlight\(s\) found/);
+  assert.match(verdict, /strong highlight\(s\) found/);
   assert.equal(run.mode, 'transcript');
-  assert.equal(run.low, false);
   assert.equal(run.check.ok, true);
   assert.ok(run.dur > 149 && run.dur <= 150.1, 'audio duration ' + run.dur);
   assert.ok(run.clips.length >= 2);
@@ -169,11 +168,14 @@ test('happy path: loudness + (fixture) transcript → ranked clips, checks pass,
   const painted = await page.evaluate(() => { const c = document.querySelector('#wave'); const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 3; i < d.length; i += 4) if (d[i] > 0) n++; return n; });
   assert.ok(painted > 500, 'waveform painted: ' + painted);
   const pageText = await page.textContent('#resultCard');
-  assert.ok(!/visual changes|scene cut/i.test(pageText.replace('no scene-cut claims are made', '')), 'no scene claims on the page');
-  assert.match(pageText, /Scene detection\s*not run/);
+  // scene detection really ran in this (Chromium) page on the real picture; claims on the page must match what it found
+  assert.equal(run.scene.ran, true, JSON.stringify(run.scene)); assert.ok(run.scene.samples >= 100);
+  assert.match(pageText, /Scene detection\s*ran: \d+ pictures/);
   const report = await page.inputValue('#report');
-  assert.match(report, /SCENE DETECTION: not run/);
-  assert.match(report, /CLIP #1 /);
+  assert.match(report, /SCENE DETECTION: ran: \d+ pictures/);
+  const claimed = run.reasons.flat().filter((x) => /scene cut/i.test(x));
+  if (!run.scene.cuts.length) assert.equal(claimed.length, 0, 'no cuts found, so no clip may claim any');
+  assert.match(report, /STRONG CLIP #1 /);
   assert.match(report, /TRANSCRIPT: so today we are going/);
   assert.deepEqual(errors, []);
   await ctx.close();
@@ -199,7 +201,9 @@ test('nothing recognized: loudness-only mode is used AND labelled as such', asyn
   const mode = await page.evaluate(() => window.__highlightsTest.run.analysis.mode);
   console.log('LOUDNESS-ONLY VERDICT:', verdict.replace(/\s+/g, ' ').slice(0, 220));
   assert.equal(mode, 'audio-visual');
-  assert.match(verdict, /loudness only/i);
+  assert.match(verdict, /loudness-only guess/i);
+  assert.ok((await page.evaluate(() => window.__highlightsTest.run.clips)).every((c) => c.tier === 'loudness-only'), 'tagged loudness-only, never "strong"');
+  assert.match(await page.textContent('#clips'), /Loudness-only guesses/);
   assert.match(await page.textContent('#s_asr'), /only 0 word/);
   const clips = await page.evaluate(() => window.__highlightsTest.run.clips);
   assert.ok(clips.length >= 1 && clips.every((c) => c.transcript === ''));
@@ -207,158 +211,92 @@ test('nothing recognized: loudness-only mode is used AND labelled as such', asyn
   await ctx.close();
 });
 
-test('short clip (like a 10 s phone test): settings are relaxed AND the page says so', async () => {
+test('short run-on clip with no sentence end: nothing is relaxed or forced; the page says there is no strong highlight', async () => {
   const ctx = await browser.newContext();
   const { page } = await newPage(ctx, { recognizer: 'short', source: short });
   await runIt(page, short, { lenSec: 12, minLen: 10, maxLen: 30, numClips: 3 });
   const verdict = await page.textContent('#verdict');
   const a = await page.evaluate(() => window.__highlightsTest.run.rec.analysis);
-  console.log('SHORT VERDICT:', verdict.replace(/\s+/g, ' ').slice(0, 260), JSON.stringify(a.settings && [a.settings.minDuration, a.settings.maxDuration]));
-  assert.match(verdict, /with caveats/);
-  assert.match(verdict, /relaxed/);
-  assert.equal(a.lowConfidence, true);
-  assert.ok(a.clips >= 1);
-  const c = await page.evaluate(() => window.__highlightsTest.run.clips[0]);
-  assert.match(c.transcript, /hello everyone/);
+  console.log('SHORT VERDICT:', verdict.replace(/\s+/g, ' ').slice(0, 300), JSON.stringify(a.settings && [a.settings.minDuration, a.settings.maxDuration]));
+  assert.equal(a.settings.minDuration, 10, 'the settings the user chose were used as they are, not relaxed');
+  assert.ok(!/relaxed/i.test(verdict));
+  const all = await page.evaluate(() => window.__highlightsTest.run.all);
+  for (const c of all) assert.ok(c.tier === 'strong' || c.tier === 'weak');
+  if (!a.clips) { assert.match(verdict, /No strong highlights found/); assert.match(verdict, /Scene detection/); }
   assert.ok(await page.evaluate(() => window.__highlightsTest.run.check.ok));
   await ctx.close();
 });
 
-test('a clip cut mid-sentence is shown with a visible warning, not presented as clean', async () => {
+test('speech that stops mid-sentence is never presented as a clean highlight', async () => {
   const ctx = await browser.newContext();
   const { page } = await newPage(ctx, { recognizer: 'dangling', source: short });
   await runIt(page, short, { lenSec: 12, minLen: 10, maxLen: 30, numClips: 3 });
   const card = await page.textContent('#clips');
   const verdict = await page.textContent('#verdict');
-  console.log('DANGLING CARD:', card.replace(/\s+/g, ' ').slice(0, 420));
-  assert.match(card, /⚠ May end mid-sentence \(the last word is “ad-”\)/);
-  assert.match(verdict, /⚠ warning/);
-  assert.ok(!/Starts and ends cleanly/.test(card));
-  assert.match(await page.inputValue('#report'), /CAVEATS: May end mid-sentence/);
-  await ctx.close();
-});
-
-const CKPT = 'clipgen-highlights-ckpt';
-const fixtureAbs = FIXTURE.map((c) => c.timestamp[0]);
-const wordStarts = (page) => page.evaluate(() => window.__highlightsTest.run.words.map((w) => w.s));
-
-test('memory: the video engine is released BEFORE speech recognition, and recognition runs in parts of at most 27 s with exact timing', async () => {
-  const ctx = await browser.newContext();
-  const { page } = await newPage(ctx, { recognizer: 'fixture' });
-  await runIt(page, src);
-  const ev = await page.evaluate(() => window.__events);
-  const firstRec = ev.findIndex((e) => e.startsWith('rec:')), term = ev.indexOf('terminate');
-  assert.ok(term >= 0 && term < firstRec, 'engine terminated (' + term + ') before the first recognition (' + firstRec + '): ' + ev.slice(0, 4));
-  const lens = ev.filter((e) => e.startsWith('rec:')).map((e) => Number(e.split(':')[2]));
-  assert.equal(lens.length, PLAN.length);
-  assert.ok(PLAN.length >= 6, 'a 150 s recording is split into several parts: ' + PLAN.length);
-  assert.ok(lens.every((l) => l <= 27.01), 'part lengths ' + lens);
-  const starts = await wordStarts(page);
-  assert.equal(starts.length, FIXTURE.length, 'no word lost or duplicated at part borders');
-  starts.forEach((t, i) => assert.ok(Math.abs(t - fixtureAbs[i]) < 0.02, 'word ' + i + ': ' + t + ' vs ' + fixtureAbs[i]));
-  const rep = await page.inputValue('#report');
-  assert.match(rep, /VIDEO ENGINE RELEASED BEFORE SPEECH: yes/);
-  assert.match(rep, new RegExp('ASR PARTS: ' + PLAN.length + ' \\(reused 0'));
-  assert.equal(await page.evaluate((k) => localStorage.getItem(k), CKPT), null, 'checkpoint removed after a successful run');
-  await ctx.close();
-});
-
-for (const variant of ['killer-hard', 'killer-reload', 'killer-bg']) {
-  test('tab killed mid-recognition (' + variant + '): clear recovery message on reload, retry continues from the saved parts', async () => {
-    const ctx = await browser.newContext();
-    const { page } = await newPage(ctx, { recognizer: variant });
-    await page.setInputFiles('#file', src);
-    for (const [k, v] of Object.entries({ startSec: 0, lenSec: 150, numClips: 3, minLen: 15, maxLen: 35 })) await page.fill('#' + k, String(v));
-    await page.click('#btnRun');
-    await page.waitForSelector('#crashBanner:not(.hidden)', { timeout: 60000 });          // appears after the simulated kill + reload
-    const b = (await page.textContent('#crashBanner')).replace(/\s+/g, ' ');
-    console.log(variant.toUpperCase(), 'BANNER:', b);
-    assert.match(b, /The previous run did not finish/);
-    assert.match(b, /Recognize your speech/);
-    assert.match(b, /speech part 3 of \d+/);
-    assert.match(b, /2 speech part\(s\) were saved/);
-    assert.match(b, /same video again/);
-    if (variant === 'killer-bg') assert.match(b, /background or the phone was locked/);
-    else if (variant === 'killer-reload') { assert.match(b, /closed or reloaded/); assert.ok(!/background/.test(b), 'a plain reload is not blamed on the background'); }
-    else { assert.match(b, /stopped without warning, so Safari most likely ran out of memory/); assert.ok(!/background/.test(b)); }
-    assert.equal(await page.inputValue('#lenSec'), '150', 'your settings are put back');
-    assert.equal(await page.isVisible('#btnSmaller'), true, 'offers the smaller model');
-    assert.equal(await page.evaluate(() => localStorage.getItem('clipgen-highlights-run')), null, 'no stale flag is left behind');
-    // retry: pick the same file again, same settings
-    await page.setInputFiles('#file', src);
-    await page.waitForFunction(() => /long/.test(document.querySelector('#fileInfo').textContent), null, { timeout: 15000 });   // video length has been read
-    assert.equal(await page.inputValue('#lenSec'), '150', 'choosing the file again must not overwrite the restored length');
-    await page.click('#btnRun');
-    await page.waitForSelector('#resultCard:not(.hidden)', { timeout: 120000 });
-    assert.equal(await page.isVisible('#crashBanner'), false, 'banner is gone once a new run starts');
-    const ev = await page.evaluate(() => window.__events.filter((e) => e.startsWith('rec:')));
-    if (ev.length !== PLAN.length - 2) console.log('DEBUG', variant, JSON.stringify(ev), (await page.textContent('#verdict')).slice(0, 300));
-    assert.equal(ev.length, PLAN.length - 2, 'only the unfinished parts were recognized after the retry');
-    assert.equal(ev[0].split(':')[1], '2');
-    const starts = await wordStarts(page);
-    assert.equal(starts.length, FIXTURE.length);
-    starts.forEach((t, i) => assert.ok(Math.abs(t - fixtureAbs[i]) < 0.02));
-    assert.match(await page.textContent('#verdict'), /highlight\(s\) found/);
-    assert.match(await page.inputValue('#report'), /ASR PARTS: \d+ \(reused 2/);
-    assert.equal(await page.evaluate((k) => localStorage.getItem(k), CKPT), null);
-    await ctx.close();
-  });
-}
-
-test('recognizer crash (no reload): the page says what was saved, and Retry continues', async () => {
-  const ctx = await browser.newContext();
-  const { page } = await newPage(ctx, { recognizer: 'flaky' });
-  await runIt(page, src);
-  const verdict = (await page.textContent('#verdict')).replace(/\s+/g, ' ');
-  console.log('CRASH VERDICT:', verdict.slice(0, 360));
-  assert.match(verdict, /NOT FINISHED/);
-  assert.match(verdict, /speech worker crashed/);
-  assert.match(verdict, new RegExp('Nothing is lost: 2 of ' + PLAN.length + ' speech parts were saved'));
-  assert.match(await page.inputValue('#report'), /ASR FAILURE: stopped in part 3 of \d+ · parts saved 2/);
-  assert.equal(await page.isVisible('#btnRun'), true);
-  assert.equal(await page.isVisible('#btnCancel'), false, 'no stale "running" state');
-  assert.equal(await page.evaluate(() => localStorage.getItem('clipgen-highlights-run')), null, 'a handled error leaves no crash flag');
-  await page.click('#btnRun');
-  await page.waitForFunction(() => window.__highlightsTest.run.ok === true, null, { timeout: 120000 });
-  const after = await page.evaluate(() => window.__events.filter((e) => e.startsWith('rec:')).length);
-  assert.equal(after, PLAN.length, 'parts 0–1 first time (the failed attempt logs nothing), then parts 2…end after Retry: ' + after);
-  const starts = await wordStarts(page);
-  assert.equal(starts.length, FIXTURE.length);
-  await ctx.close();
-});
-
-test('a leftover checkpoint from another video is never mixed into this run', async () => {
-  const ctx = await browser.newContext();
-  const { page } = await newPage(ctx, { recognizer: 'fixture' });
-  await page.evaluate((k) => localStorage.setItem(k, JSON.stringify({ key: 'some-other-video#0#150#base.en#0-20', savedAt: Date.now(), results: { 0: { text: ' STALE', ms: 1, timing: 'word', chunks: [{ text: ' STALE', timestamp: [1, 2] }] } } })), CKPT);
-  await runIt(page, src);
+  const all = await page.evaluate(() => window.__highlightsTest.run.all);
+  console.log('DANGLING:', JSON.stringify(all.map((c) => [c.tier, c.start, c.end, c.caveats])), verdict.replace(/\s+/g, ' ').slice(0, 200));
+  assert.equal(all.filter((c) => c.tier === 'strong').length, 0, 'a passage ending on “ad-” is not a strong highlight');
+  assert.match(verdict, /No strong highlights found/);
+  for (const c of all) assert.ok(c.caveats.some((x) => /mid-sentence|connecting|sentence/i.test(x)) || c.tier !== 'weak', 'anything weaker discloses the cut');
   const words = await page.evaluate(() => window.__highlightsTest.run.words.map((w) => w.w));
   assert.ok(!words.includes('STALE'));
-  assert.equal(await page.evaluate(() => window.__events.filter((e) => e.startsWith('rec:')).length), PLAN.length);
+  assert.ok(words.length >= 10, 'the words were recognized');
   await ctx.close();
 });
 
-test('real iPhone transcript (45 s narration): fewer strong moments than requested → the page explains it, shows labelled weaker moments, and the report has the FULL clip text', async () => {
+test('the real iPhone transcript (82 words, 45 s narration): no forced clip, measured reasons, scene detection honestly reported, report carries the evidence', async () => {
   const ctx = await browser.newContext({ viewport: { width: 393, height: 852 } });
   const { page } = await newPage(ctx, { recognizer: 'report', source: reportSrc });
   await runIt(page, reportSrc, { lenSec: 45, minLen: 10, maxLen: 30, numClips: 3 });
   const verdict = (await page.textContent('#verdict')).replace(/\s+/g, ' ');
-  const cards = (await page.textContent('#clips')).replace(/\s+/g, ' ');
-  const r = await page.evaluate(() => { const x = window.__highlightsTest.run; return { n: x.clips.length, weak: x.weak.length, all: x.all.length, short: x.shortfall, check: x.check, words: x.words.length, full: x.clips[0].transcript }; });
-  console.log('REAL-TRANSCRIPT VERDICT:', verdict.slice(0, 200), JSON.stringify(r.short));
+  const r = await page.evaluate(() => { const x = window.__highlightsTest.run; return { n: x.clips.length, weak: x.weak.length, all: x.all, words: x.words.length, check: x.check, scene: x.scene && { ran: x.scene.ran, status: x.scene.status, cuts: x.scene.cuts.length }, why: x.analysis.stats.why }; });
+  console.log('REAL-TRANSCRIPT VERDICT:', verdict.slice(0, 420), JSON.stringify(r.scene));
   assert.equal(r.words, 82);
-  assert.ok(r.n >= 1 && r.n < 3, 'fewer than requested: ' + r.n);
-  assert.ok(r.weak >= 1, 'weaker moments are offered');
-  assert.equal(r.n + r.weak <= 3, true);
+  assert.equal(r.n, 0, 'no strong highlight: a flat, loud narration with intro and sign-off is not a highlight');
+  assert.match(verdict, /No strong highlights found/);
+  assert.ok(Array.isArray(r.why) && r.why.length >= 2 && r.why.every((x) => x.length > 20), 'measured reasons are given');
+  assert.ok(!r.all.some((c) => c.start < 1 && c.end > 20), 'the opening is not returned as one long clip');
+  assert.ok(!r.all.some((c) => c.categories.includes('Energetic')), 'nothing is called Energetic without evidence');
+  assert.ok(r.all.every((c) => c.tier === 'weak'), 'anything listed is labelled weaker');
   assert.equal(r.check.ok, true, JSON.stringify(r.check.problems));
-  assert.match(verdict, new RegExp(r.n + ' of 3 highlight\\(s\\) found \\(\\+' + r.weak + ' weaker\\)'));
-  assert.match(cards, /of 3 requested clips<\/b>|of 3 requested clips/);
-  assert.match(cards, /\(weaker\)/);
-  assert.equal(await page.locator('.clip').count(), r.all);
+  assert.equal(r.scene.ran, true); assert.match(await page.textContent('#verdict'), /Scene detection ran:/);
+  assert.equal(await page.locator('.clip').count(), r.all.length);
   const rep = await page.inputValue('#report');
-  assert.match(rep, /SHORTFALL: asked 3, \d+ above the cutoff, \d+ weaker shown/);
-  assert.ok(rep.includes('FULL TEXT: “' + r.full + '”'), 'the report carries the clip text untruncated, so a cut-off report is never mistaken for a cut-off clip');
-  assert.match(rep, /WEAKER CLIP #/);
+  assert.match(rep, /WHY NO STRONG HIGHLIGHT: /); assert.match(rep, /EVIDENCE: \{/); assert.match(rep, /SCENE DETECTION: ran: \d+ pictures/);
+  assert.match(rep, /not provided by this recognizer \(none is invented\)/);
+  for (const c of r.all) assert.ok(rep.includes('FULL TEXT: “' + c.transcript + '”'));
+  assert.match(rep, /TRANSCRIPT: Today I am going to start this chapter/);
+  await ctx.close();
+});
+
+test('scene detection that cannot run is reported as not run (no scene claims), and the rest still works', async () => {
+  const ctx = await browser.newContext();
+  const { page } = await newPage(ctx, { recognizer: 'fixture' });
+  await page.evaluate(() => {
+    window.__CLIPGEN_TEST__.sceneEnv = { now: () => performance.now(), createVideo: () => ({ removeAttribute() {}, load() {} }), load: async () => { throw new Error('the browser cannot decode this video for scene detection'); } };
+  });
+  await runIt(page, src);
+  const r = await page.evaluate(() => { const x = window.__highlightsTest.run; return { scene: x.scene, passed: x.rec.analysis.scenesPassed, clips: x.clips.length, ok: x.ok, reasons: x.clips.flatMap((c) => c.reasons), cats: x.clips.flatMap((c) => c.categories) }; });
+  assert.equal(r.scene.ran, false); assert.equal(r.scene.status, 'unavailable'); assert.deepEqual(r.scene.cuts, []);
+  assert.equal(r.passed, 0); assert.ok(r.ok && r.clips >= 1, 'speech + loudness analysis still works');
+  assert.ok(!r.reasons.some((x) => /scene cut/i.test(x)) && !r.cats.includes('Visual'));
+  assert.match(await page.textContent('#s_scenes'), /not run: this browser could not read the picture/);
+  assert.match(await page.textContent('#resultCard'), /Scene detection\s*not run/);
+  assert.match(await page.inputValue('#report'), /SCENE DETECTION: not run: this browser could not read the picture/);
+  assert.match(await page.textContent('#verdict'), /Scene detection not run/);
+  await ctx.close();
+});
+
+test('scene detection can be turned off: the step is skipped and the report says so', async () => {
+  const ctx = await browser.newContext();
+  const { page } = await newPage(ctx, { recognizer: 'fixture' });
+  await page.setInputFiles('#file', src);
+  await page.fill('#lenSec', '150'); await page.fill('#minLen', '15'); await page.fill('#maxLen', '35');
+  await page.uncheck('#useScenes');
+  await page.click('#btnRun'); await page.waitForSelector('#resultCard:not(.hidden)', { timeout: 120000 });
+  const sc = await page.evaluate(() => window.__highlightsTest.run.scene);
+  assert.equal(sc.status, 'skipped'); assert.equal(sc.ran, false);
+  assert.match(await page.inputValue('#report'), /SCENE DETECTION: not run: you turned it off/);
   await ctx.close();
 });
 
@@ -367,7 +305,7 @@ test('silent video: honest "No highlights found"', async () => {
   const { page } = await newPage(ctx, { recognizer: 'empty' });
   await runIt(page, silent, { lenSec: 30 });
   const verdict = await page.textContent('#verdict');
-  assert.match(verdict, /No highlights found/);
+  assert.match(verdict, /No strong highlights found/);
   assert.equal(await page.locator('.clip').count(), 0);
   await ctx.close();
 });

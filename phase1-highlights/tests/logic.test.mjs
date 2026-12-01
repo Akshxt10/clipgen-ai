@@ -47,7 +47,8 @@ function transcript() {
   ];
   return lines.flatMap(([s, t]) => W(t, s));
 }
-const settings = (o) => normalizeSettings(Object.assign({ numClips: 3, minDuration: 15, maxDuration: 35, intensity: 'balanced' }, o), 150);
+// minDuration 10: the second loud moment (112–123 s) is only about 11 s long; the analyser must not stretch a clip over the 17 s of silence after it to reach 15 s
+const settings = (o) => normalizeSettings(Object.assign({ numClips: 3, minDuration: 10, maxDuration: 35, intensity: 'balanced' }, o), 150);
 
 test('transcript mode: top clips land on the loud, hooky, emotional parts; invariants hold', () => {
   const words = normalizeWords(transcript().map((x) => ({ text: ' ' + x.w, timestamp: [x.s, x.e] })), 150);
@@ -59,7 +60,7 @@ test('transcript mode: top clips land on the loud, hooky, emotional parts; invar
   assert.ok(top.start >= 55 && top.end <= 135, 'top clip is in the loud region: ' + top.start + '–' + top.end);
   for (const c of r.clips) {
     assert.ok(c.start >= 0 && c.end <= 150 && c.end > c.start);
-    assert.ok(c.duration >= 14 && c.duration <= 36.5, 'length ' + c.duration);
+    assert.ok(c.duration >= 9 && c.duration <= 36.5, 'length ' + c.duration);
     assert.ok(!words.some((w) => w.s < c.start - 1e-6 && w.e > c.start + 1e-6), 'start cuts inside a word');
     assert.ok(!words.some((w) => w.s < c.end - 1e-6 && w.e > c.end + 1e-6), 'end cuts inside a word');
     assert.ok(c.reasons.length && c.categories.length && c.transcript.length > 10);

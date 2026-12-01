@@ -39,6 +39,41 @@ labelled **weaker** (never overlapping the strong ones). If none exist it says w
 Correction: the "…ad -" ending seen in the first test report was the REPORT cutting each clip's text at 140 characters, not necessarily a real
 clip boundary. The report now carries the full clip text. (The mid-sentence protections from the quality pass are still real and tested.)
 
+## Selection-quality fix (after the third iPhone run: "highlights-v3", IMG_4714.mov, 82 words)
+The report returned Clip #1 = 0–27.9 s (score 50, "almost the whole opening") and Clip #2 starting with "So,". Root causes found in the old `analyze.js`:
+1. Loudness and speech rate were **rank-normalised** inside the video, so a video where everything is equally loud still had a "loudest" part, and
+   the loud intro/narration got full energy credit.
+2. Sentence structure (clean start/end, length fit, completeness) was **additive evidence**, so a long run of whole sentences scored well
+   with no interesting content at all, and longer windows (more sentences) won.
+3. A "So," start cost only a small penalty; "Mr." was split as a sentence end; intro ("today I am going to…") and sign-off ("thank you, bye")
+   were treated like content; the page then relaxed the settings and padded the list with "weaker" clips to reach the requested count.
+4. Scene detection never ran, so the picture contributed nothing.
+
+What changed (`analyze.js`, shared with the backend and kept identical by a test; `scenes.js` is new):
+- **Absolute evidence, not ranks.** Delivery is measured in dB above this video's own normal speech level; if every passage is equally loud,
+  nothing counts as emphatic. Loudness alone can never make a clip when there is a transcript (a content-evidence gate), and "Energetic" is
+  shown only with the measured dB in the reason.
+- **Structure only scales down** (sentence start/end, focus, intro/outro talk, plausible transcript, a long pause inside = two moments).
+  A clip longer than 60 % of the maximum must be interesting all the way through. More than 6 s of silence never sits inside one clip.
+- **Strong vs weaker, kept apart.** Strong clips need real evidence, a clean start (no "So / And / But…", not mid-sentence) and a full-sentence ending.
+  Weaker candidates (some evidence, one strong gate missed) are listed in their own section, unticked, with ⚠ notes, at most 3, never overlapping. No relaxing, no padding:
+  if only one moment is good you get one; if none, the page says **"No strong highlights found"** with measured reasons (delivery spread in dB, cue words found,
+  intro/sign-off lines, rejection counts).
+- **Whisper errors, honestly.** There is still no per-word confidence from this recognizer and none is invented. Indirect signals only: words over near-silence,
+  repeated words, broken fragments ("ad -op"), long stretches with almost no ordinary function words. These reduce the weight of text evidence and are shown as warnings.
+  Ordinary mis-hearings remain undetectable.
+- **"Mr." / "Dr." / initials** no longer end a sentence.
+- **Continuous narration** (no real silence) no longer breaks the speech-level baseline.
+- **No transcript:** only the sound can be used, so the result is tagged `loudness-only` and shown as "Loudness-only guesses", never as highlights.
+
+### Scene detection (`scenes.js`, new — really runs, or says it did not)
+The video is opened in a hidden `<video>` (the browser's decoder, nothing copied or uploaded), seeked to at most 150 moments (≥ 0.5 s apart), each drawn on a 64×36 canvas
+(~350 KB in total). A cut = a large average pixel change **and** a different brightness histogram **and** clearly above the local normal (so a pan or handheld shake is not a string of cuts).
+Time limit 75 s (it thins the sampling if seeks are slow, and stops with "partial" if still too slow). Each seek is verified (a video that stays at 0 s is not reported as "no cuts").
+Result states: `ran` / `ran partly` / `not run: this browser could not read the picture (reason)` / `failed` / `not run: you turned it off`. Scene cuts reach the scoring only if it ran.
+It only notices that the picture changed. It does **not** understand faces, action or what is shown. Tested in headless Chromium on synthetic videos with ffmpeg (hard cuts found at the right
+times; a pan and a moving picture give none); **iPhone Safari is untested**: if it makes Safari stop, untick "Look at the picture for scene changes" (the recovery banner says so).
+
 ## Memory safety and crash recovery (after a real-iPhone run stopped during “Recognize your speech”)
 The cause on that phone is NOT confirmed (the sandbox cannot see iPhone memory). Two likely contributors were removed, and recovery was added:
 - The video engine stays loaded while Whisper loads → it is now released right after the audio is extracted.
@@ -57,8 +92,8 @@ The cause on that phone is NOT confirmed (the sandbox cannot see iPhone memory).
 - Scores are **heuristics**, not human judgement. The automatic checks prove the clips are well-formed, not that they are good.
   Whether they are good highlights is your call (the page asks).
 - English cue lists (hooks, emotions …). Other languages fall back mostly to loudness/rate.
-- No scene-cut signal yet.
-- If nothing qualifies, the page relaxes the settings step by step and tells you; if it still finds nothing it says so.
+- Scene detection only sees that the picture changed; whether it works on iPhone Safari is unconfirmed until you test it.
+- If nothing qualifies, the page says "No strong highlights found" with reasons. Settings are never relaxed and the list is never padded.
 - If no usable transcript, it uses loudness only and labels the result.
 - Window is capped at 600 s per run; recognition speed on a phone is measured by the report, not assumed.
 - Chunk-border words: a word cut by a part border can lose its tail; cuts are placed in pauses to make this rare.
@@ -66,7 +101,9 @@ The cause on that phone is NOT confirmed (the sandbox cannot see iPhone memory).
 ## Tests (`node --test phase1-highlights/tests/*.test.mjs`)
 - `logic.test.mjs`: drift guard, loudness maths, ranking on a labelled synthetic signal + fixture transcript, determinism, audio-only mode, silence → zero clips, clip checks.
 - `page.test.mjs`: the real page in headless Chromium with stand-ins (native ffmpeg for the engine, fixture words for the recognizer).
-  Also: offset start, nothing recognized, short clip, silent video, blocked CDN, no audio track.
+  Also: offset start, nothing recognized, short clip, silent video, blocked CDN, no audio track, the real 82-word transcript, scene detection ran / could not run / turned off.
+- `selection.test.mjs`: the real 82-word transcript and the edge cases (long opening, quiet-but-meaningful, loud-but-uninteresting, connecting-word start, garbled text, no-good-highlight, scene cuts alone).
+- `scenes.test.mjs`: cut detection, failure/partial/cancel paths with a fake browser, and the real sampler in Chromium on synthetic videos.
 Real Whisper recognition and the quality of picks on real content are **not** testable in the sandbox.
 
 ## Step 2 — export the chosen clips as 9:16 MP4s (`export.js`, new)

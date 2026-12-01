@@ -26,3 +26,21 @@ export const NUMBER = /\b\d[\d,.]*\b|\b(one|two|three|four|five|six|seven|eight|
 export const normWord = (w) => String(w).toLowerCase().replace(/^[^\p{L}\p{N}']+|[^\p{L}\p{N}']+$/gu, '');
 // Words a sentence cannot sensibly end on. A clip whose last word is one of these (or a trailing dash/comma) was cut mid-thought.
 export const DANGLING_END = set(`a an the and or but so to of with that which because if for in on at by from as than then who whom whose when where while although though since until unless whether my your his her its our their this these those some any each every both either neither is are was were be been am will would can could should may might must do does did has have had not no very really just also too more most`);
+
+// Talk ABOUT the video rather than content OF it. A clip that opens with an intro line or closes with a sign-off is not a highlight.
+export const META_INTRO = [
+  /^(hi|hey|hello|hiya|welcome|good (morning|afternoon|evening))\b/i,
+  /^(so |okay |ok |alright )?(today|in this (video|chapter|episode|lesson|session))\b.*\b(going to|gonna|will|talk|talking|about|cover|start|begin|look at)\b/i,
+  /^(so |okay |ok |alright )?(i'?m|i am|we'?re|we are|i will|i'?ll|we will|we'?ll) (going to|gonna|about to)\b/i,
+  /^(so |okay |ok |alright )?(let'?s|let us) (start|begin|get started|dive|jump|kick)/i,
+  /^(before we (start|begin|get into)|first of all,? (let me|welcome))/i
+];
+export const META_OUTRO = [
+  /\bthank(s| you)( so much| very much| all)?( for (watching|listening|joining|tuning|reading))?[.!]?$/i,
+  /\bthat'?s (all|it)( for (today|now|this (video|chapter|episode)))?\b/i,
+  /\b(see you|bye|goodbye|until next time|catch you|take care)\b/i,
+  /\b(subscribe|like and|hit the bell|link in (the )?(bio|description)|follow me)\b/i
+];
+// Short forms whose full stop does not end a sentence ("Mr. Lam", "Dr. Smith", "e.g.")
+export const ABBREVIATIONS = /^(mr|mrs|ms|dr|prof|sr|jr|st|vs|mt|capt|gen|lt|sgt|col|gov|sen|rep|e\.g|i\.e)\.$/i;
+export const INITIAL = /^[A-HJ-Z]\.$/;                // "J. Smith" (but not "I.", which can end a sentence)

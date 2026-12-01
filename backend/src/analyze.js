@@ -5,23 +5,28 @@
   actual audio, and (only when a scene detector actually ran and found cuts) the scene cuts of the picture.
   Nothing is random; the same input gives the same output.
 
-  1. sentences   words → speech units (sentence ends, long pauses)
+  1. sentences   words → speech units (sentence ends, long pauses; "Mr." does not end a sentence)
   2. candidates  every run of whole units whose length is within [min, max]
-  3. features    audio energy/peaks/variation, speech rate/density, opening hook, questions, emotion, surprise, humour,
-                 information, storytelling, scene activity (only if cuts were detected), boundary quality (does it start
-                 and end on a whole sentence?), transcript reliability (see below)
-  4. score       weighted blend → 0–100 "engagement potential"; boundary quality and reliability scale the result down;
-                 the strongest signals become labels + reasons. Reasons only state things that were measured.
-  5. selection   best first; no overlaps, no near-duplicate text, minimum gaps; stricter/looser by "intensity"
+  3. evidence    what, MEASURED, makes a passage worth clipping — and only that:
+                   content : opening hook, question (+answer), emotion / surprise / humour wording, information, story cues
+                   audio   : delivery louder than this video's OWN normal speech level, in dB (not a rank: a video whose
+                             every second is equally loud has no emphatic moment), and unusually varied delivery
+                   picture : scene cuts, only if a scene detector actually ran
+                 Structure (clean start/end, length, pace) is NOT evidence. It can only scale a score down.
+  4. score       evidence × quality multipliers (clean boundaries, focus, intro/outro talk, transcript trust, length, pace)
+  5. selection   STRONG clips need real evidence, content evidence (loudness alone never qualifies when there is a transcript),
+                 a start that is not a connecting word and an end on a finished sentence. WEAKER clips have some evidence but
+                 miss a strong gate. If nothing qualifies, nothing is returned — fewer clips (or none) is the honest answer.
   6. boundaries  cut at pauses, never inside a word, small lead-in / tail
-  Without a transcript (no speech or no recognizer) it falls back to audio (+ scene) signals only and says so.
+  Without a transcript it falls back to audio (+ scene) signals only; those picks are labelled "loudness-only".
 
   Transcript reliability: a speech recognizer cannot tell us which of its words are wrong, so this is only an INDIRECT
-  check. If the words carry a confidence "p" (0–1) it is used. Otherwise three measurable red flags are used: words timed
-  over near-silent audio, implausible word durations, and runaway repetition. It will not catch an ordinary
+  check. If the words carry a confidence "p" (0–1) it is used. Otherwise measurable red flags are used: words timed over
+  near-silent audio, implausible word durations, runaway repetition, broken word fragments ("ad-"), and passages with almost
+  no ordinary function words. Text evidence from a passage that trips them counts for less. It will not catch an ordinary
   mis-hearing ("soil" for "so").
 */
-import { HOOK_STARTS, HOOK_WORDS, EMOTION, SURPRISE, SURPRISE_PHRASES, FUNNY, LAUGH_MARKERS, INFO, STORY, STORY_PHRASES, NUMBER, CONTINUATION_START, STOPWORDS, DANGLING_END, normWord } from './lexicon.js';
+import { HOOK_STARTS, HOOK_WORDS, EMOTION, SURPRISE, SURPRISE_PHRASES, FUNNY, LAUGH_MARKERS, INFO, STORY, STORY_PHRASES, NUMBER, CONTINUATION_START, STOPWORDS, DANGLING_END, META_INTRO, META_OUTRO, ABBREVIATIONS, INITIAL, normWord } from './lexicon.js';
 import { clamp, round } from './util.js';
 
 export const PLATFORM_PRESETS = {
@@ -33,10 +38,11 @@ export const PLATFORM_PRESETS = {
   custom: { label: 'Custom', min: 15, max: 60, aspect: '9:16' }
 };
 
+// minScore: score gate. minEv: total evidence gate. minContent: content evidence gate (only with a transcript).
 export const INTENSITY = {
-  conservative: { minScore: 55, gap: 4, overlap: 0, sim: 0.45 },
-  balanced: { minScore: 38, gap: 2, overlap: 0, sim: 0.55 },
-  aggressive: { minScore: 22, gap: 1, overlap: 0, sim: 0.7 }
+  conservative: { minScore: 50, minEv: 0.42, minContent: 0.2, gap: 4, overlap: 0, sim: 0.45 },
+  balanced: { minScore: 34, minEv: 0.28, minContent: 0.12, gap: 2, overlap: 0, sim: 0.55 },
+  aggressive: { minScore: 20, minEv: 0.15, minContent: 0.06, gap: 1, overlap: 0, sim: 0.7 }
 };
 
 export function normalizeSettings(raw, duration) {
@@ -65,6 +71,8 @@ export function normalizeSettings(raw, duration) {
 
 /* ---------- 1. sentences ---------- */
 const SENT_END = /[.!?…。！？]["')\]]*$/;
+const lastTokenOf = (t) => String(t).trim().split(/\s+/).pop();
+const isSentEnd = (w) => { const x = String(w).replace(/["')\]]+$/, ''); return SENT_END.test(w) && !ABBREVIATIONS.test(x) && !INITIAL.test(x); };
 const endsDangling = (w) => /[-–—,;:]["')\]]*$/.test(w) || DANGLING_END.has(normWord(w));
 export function buildUnits(words) {
   const units = [];
@@ -73,7 +81,7 @@ export function buildUnits(words) {
     if (first < 0) return;
     const ws = words.slice(first, last + 1);
     const text = ws.map((x) => x.w).join(' ');
-    const terminal = SENT_END.test(text);
+    const terminal = isSentEnd(lastTokenOf(text));
     units.push({ i0: first, i1: last, s: ws[0].s, e: ws[ws.length - 1].e, n: ws.length, text, question: /\?["')\]]*$/.test(text), exclaim: /!["')\]]*$/.test(text), terminal,
       forced: !!forced && !terminal, dangling: !terminal && endsDangling(ws[ws.length - 1].w) });
     first = -1;
@@ -85,7 +93,7 @@ export function buildUnits(words) {
       else if ((n >= 28 && gap >= 0.3) || (words[i].e - words[first].s > 14 && gap >= 0.25)) close(i - 1, true);   // length-forced: usually mid-sentence
     }
     if (first < 0) first = i;
-    if (SENT_END.test(words[i].w)) close(i);
+    if (isSentEnd(words[i].w)) close(i);
   }
   close(words.length - 1);
   return units;
@@ -97,7 +105,8 @@ export function buildAudioUnits(loud, duration) {
   if (!rmsDb.length) return [];
   const sorted = [...rmsDb].sort((a, b) => a - b);
   const floor = sorted[Math.floor(sorted.length * 0.2)];
-  const thr = Math.max(floor + 8, -55);
+  const noSilence = sorted[Math.floor(sorted.length * 0.9)] - floor < 8;     // continuous sound, no pauses to separate
+  const thr = Math.max(noSilence ? floor - 0.5 : floor + 8, -55);
   const units = [];
   let start = null, quiet = 0;
   const minQuiet = Math.ceil(0.7 / windowSec);
@@ -156,13 +165,14 @@ function hookStrength(u, cues) {
   if (cues.num) h += 0.1;
   if (cues.surprise) h += 0.15;
   if (u.exclaim) h += 0.1;
-  if (u.n >= 3 && u.n <= 14) h += 0.15;        // short, punchy first line
+  if (h > 0 && u.n >= 3 && u.n <= 14) h += 0.15;        // short, punchy first line — only on top of a real hook cue, never on its own
   if (CONTINUATION_START.test(u.text.trim())) h -= 0.3;   // starts mid-thought
   return clamp(h, 0, 1);
 }
 
 /* ---------- transcript reliability (indirect; see header) ---------- */
 const pctile = (sorted, q) => sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * q))] : 0;
+const isFragment = (w) => /(^[-–—]\w)|(\w[-–—]$)/.test(String(w).trim());          // "ad-", "-op": the recognizer lost the thread of the word
 export function unitReliability(units, words, loudness) {
   const { windowSec, rmsDb } = loudness;
   const sorted = sortedCopy(rmsDb);
@@ -187,125 +197,214 @@ export function unitReliability(units, words, loudness) {
     const low = hasP && w.p < 0.5;
     let r = hasP ? clamp((w.p - 0.15) / 0.7, 0, 1) : 1;
     if (silent) r *= 0.3; if (odd) r *= 0.6; if (loop[k]) r *= 0.2;
-    return { r, silent, odd, loop: !!loop[k], low };
+    return { r, silent, odd, loop: !!loop[k], low, frag: isFragment(w.w) };
   });
   return units.map((u) => {
-    const o = { sum: 0, silent: 0, odd: 0, loop: 0, low: 0 };
-    if (u.i0 >= 0) for (let k = u.i0; k <= u.i1; k++) { const x = per[k]; o.sum += x.r; if (x.silent) o.silent++; if (x.odd) o.odd++; if (x.loop) o.loop++; if (x.low) o.low++; }
+    const o = { sum: 0, silent: 0, odd: 0, loop: 0, low: 0, frag: 0, lowFn: 0, fragExample: '' };
+    if (u.i0 >= 0) {
+      // a broken fragment, or a long stretch with almost no ordinary function words (real speech is ~40% of them), means the
+      // recognizer probably lost the sentence: the whole unit is trusted less. (Heuristic — a hint, not proof.)
+      let fn = 0, nFrag = 0;
+      for (let k = u.i0; k <= u.i1; k++) { if (STOPWORDS.has(toks[k])) fn++; if (per[k].frag) { nFrag++; if (!o.fragExample) o.fragExample = words[k].w; } }
+      const n = u.i1 - u.i0 + 1, sparse = n >= 8 && fn / n < 0.18;
+      const unitMult = (nFrag ? 0.6 : 1) * (sparse ? 0.65 : 1);
+      for (let k = u.i0; k <= u.i1; k++) { const x = per[k]; o.sum += x.r * unitMult; if (x.silent) o.silent++; if (x.odd) o.odd++; if (x.loop) o.loop++; if (x.low) o.low++; }
+      if (nFrag) o.frag = n; if (sparse) o.lowFn = n;
+    }
     return o;
   });
 }
 
-/* ---------- 2–4. candidates + features + scoring ---------- */
+/* ---------- what is "normal" in THIS video ---------- */
+export function audioBaseline(loudness) {
+  const { windowSec, rmsDb } = loudness, n = rmsDb.length;
+  const sortedDb = sortedCopy(rmsDb), floor = pctile(sortedDb, 0.1);
+  // above this a window counts as speech / activity. When there is no real silence (the loud and quiet ends are within 8 dB: continuous
+  // narration) there is nothing to separate speech from, so nearly everything above the −55 dB floor counts.
+  const noSilence = pctile(sortedDb, 0.9) - floor < 8;
+  const thr = Math.max(noSilence ? floor - 0.5 : floor + 8, -55);
+  const act = []; for (let i = 0; i < n; i++) if (rmsDb[i] > thr) act.push(rmsDb[i]);
+  const out = { windowSec, thr, floor, n, active: act.length, base: null, p10: null, p90: null, spread: 0, sd: 0 };
+  if (act.length < 8) return out;
+  act.sort((x, y) => x - y);
+  out.base = act[Math.floor(act.length * 0.5)]; out.p10 = act[Math.floor(act.length * 0.1)]; out.p90 = act[Math.min(act.length - 1, Math.floor(act.length * 0.9))];
+  out.spread = out.p90 - out.p10;
+  const mean = act.reduce((x, y) => x + y, 0) / act.length;
+  out.sd = Math.sqrt(act.reduce((x, y) => x + (y - mean) * (y - mean), 0) / act.length);
+  return out;
+}
+
+/* ---------- 2–4. candidates + evidence + scoring ---------- */
 export function scoreCandidates({ units, words, loudness, scenes, duration, settings }) {
   const hasText = words && words.length > 0;
   const { windowSec, rmsDb } = loudness;
   const nW = rmsDb.length;
-  const speech = (() => { const s = sortedCopy(rmsDb); return Math.max(s[Math.floor(s.length * 0.25)] || -60, -60) + 6; })();
+  const bl = audioBaseline(loudness);
+  // prefix sums over the loudness windows: every window, and "speech-active" windows only
+  const pa = new Float64Array(nW + 1), pc = new Float64Array(nW + 1), ps = new Float64Array(nW + 1), pq = new Float64Array(nW + 1);
+  for (let i = 0; i < nW; i++) { const v = rmsDb[i], act = v > bl.thr; pa[i + 1] = pa[i] + v; pc[i + 1] = pc[i] + (act ? 1 : 0); ps[i + 1] = ps[i] + (act ? v : 0); pq[i + 1] = pq[i] + (act ? v * v : 0); }
+  // Delivery measured against the video's own normal speech level (median of its speech windows), in dB. Not a rank:
+  // if every second is equally loud there is no emphatic moment, however loud it is.
+  const audioOf = (s, e) => {
+    const a = clamp(Math.floor(s / windowSec), 0, nW), b = clamp(Math.ceil(e / windowSec), 0, nW), all = b - a, cnt = pc[b] - pc[a];
+    const meanAll = all > 0 ? (pa[b] - pa[a]) / all : -120;
+    if (cnt < 4 || bl.base === null) return { meanAll, lift: 0, emph: 0, dyn: 0, cnt, all };
+    const mean = (ps[b] - ps[a]) / cnt, sd = Math.sqrt(Math.max(0, (pq[b] - pq[a]) / cnt - mean * mean)), lift = mean - bl.base;
+    return { meanAll, lift, emph: clamp((lift - 1.5) / 5, 0, 1), dyn: clamp((sd - bl.sd) / 3, 0, 1), cnt, all };
+  };
   const cues = units.map((u) => unitCues(u, words || []));
+  const uAud = units.map((u) => audioOf(u.s, u.e));
   const sceneSorted = sortedCopy(scenes || []);
   const sceneRan = sceneSorted.length > 0;               // scene features exist only if cuts were actually detected
   const unitRel = hasText ? unitReliability(units, words, loudness) : null;
-  const min = settings.minDuration, max = settings.maxDuration, ideal = min + 0.45 * (max - min);
+  const metaIn = units.map((u) => !!hasText && META_INTRO.some((re) => re.test(u.text.trim())));
+  const metaOut = units.map((u) => !!hasText && u.n <= 9 && META_OUTRO.some((re) => re.test(u.text.trim())));
+  const hasEv = units.map((u, k) => hasText
+    ? (cues[k].emotion > 0 || cues[k].surprise > 0 || cues[k].funny > 0 || cues[k].info >= 1 || cues[k].story >= 2 || u.question || HOOK_STARTS.some((re) => re.test(u.text.trim())) || uAud[k].lift >= 3)
+    : uAud[k].lift >= 3);
+  const min = settings.minDuration, max = settings.maxDuration, ideal = min + 0.35 * (max - min);
   const raw = [];
 
   for (let i = 0; i < units.length; i++) {
     let words_n = 0, emo = 0, sur = 0, fun = 0, inf = 0, sto = 0, ex = 0, question = false, answered = false;
-    let relSum = 0, nSilent = 0, nOdd = 0, nLoop = 0, nLow = 0;
-    let sum = 0, sum2 = 0, cnt = 0, mx = -120, speechW = 0, wp = Math.max(0, Math.floor(units[i].s / windowSec));
+    let relSum = 0, nSilent = 0, nOdd = 0, nLoop = 0, nLow = 0, nFrag = 0, nSparse = 0, fragExample = '';
+    let nU = 0, nEv = 0, metaMid = 0, outro = 0, gapMax = 0;
     for (let j = i; j < units.length; j++) {
       const u = units[j];
       const dur = u.e - units[i].s;
       if (dur > max) break;
-      if (unitRel) { const q = unitRel[j]; relSum += q.sum; nSilent += q.silent; nOdd += q.odd; nLoop += q.loop; nLow += q.low; }
+      if (j > i && u.s - units[j - 1].e > 6) break;      // more than 6 s of silence is never inside one moment
+      if (unitRel) { const q = unitRel[j]; relSum += q.sum; nSilent += q.silent; nOdd += q.odd; nLoop += q.loop; nLow += q.low; nFrag += q.frag; nSparse += q.lowFn; if (q.fragExample && !fragExample) fragExample = q.fragExample; }
       words_n += u.n; emo += cues[j].emotion; sur += cues[j].surprise; fun += cues[j].funny; inf += cues[j].info; sto += cues[j].story; ex += cues[j].ex;
       if (j === i && u.question) question = true;
       if (question && j > i) answered = true;
-      const wEnd = Math.min(nW, Math.ceil(u.e / windowSec));
-      for (; wp < wEnd; wp++) { const v = rmsDb[wp]; sum += v; sum2 += v * v; cnt++; if (v > mx) mx = v; if (v > speech) speechW++; }
+      nU++; if (hasEv[j]) nEv++;
+      if (j > i) gapMax = Math.max(gapMax, u.s - units[j - 1].e);
+      if (j > i && metaIn[j]) metaMid++;
+      if (metaOut[j]) outro++;
       if (dur < min) continue;
-      const mean = cnt ? sum / cnt : -120;
-      const sd = cnt ? Math.sqrt(Math.max(0, sum2 / cnt - mean * mean)) : 0;
       const next = units[j + 1];
       const tail = next ? next.s - u.e : 1.5;
       const cutCount = countIn(sceneSorted, units[i].s, u.e);
       raw.push({
-        i, j, s: units[i].s, e: u.e, dur,
-        mean, peak: mx, sd, wps: hasText ? words_n / Math.max(1, dur) : 0, density: cnt ? speechW / cnt : 0,
+        i, j, s: units[i].s, e: u.e, dur, au: audioOf(units[i].s, u.e),
+        wps: hasText ? words_n / Math.max(1, dur) : 0,
         emo, sur, fun, inf, sto, ex, words_n, question, answered, scenesPerMin: cutCount / Math.max(1, dur) * 60,
         complete: (u.terminal ? 0.6 : 0.25) + (tail >= 0.5 ? 0.4 : tail >= 0.25 ? 0.2 : 0), contStart: hasText && CONTINUATION_START.test(units[i].text.trim()),
-        cuts: cutCount, sceneRan,
+        cuts: cutCount, sceneRan, gapMax,
         endQ: !hasText ? 1 : u.terminal ? 1 : (u.forced || u.dangling) ? 0 : 0.55,
         startQ: !hasText ? 1 : (i > 0 && units[i - 1].forced) ? 0 : CONTINUATION_START.test(units[i].text.trim()) ? 0.35 : 1,
-        rel: hasText && words_n ? { value: clamp(relSum / words_n, 0, 1), n: words_n, silent: nSilent / words_n, odd: nOdd / words_n, loop: nLoop / words_n, low: nLow / words_n } : null
+        sustain: nEv / nU, units: nU, metaFirst: metaIn[i], metaMid, outro, outroLast: metaOut[j],
+        rel: hasText && words_n ? { value: clamp(relSum / words_n, 0, 1), n: words_n, silent: nSilent / words_n, odd: nOdd / words_n, loop: nLoop / words_n, low: nLow / words_n, frag: nFrag / words_n, lowFn: nSparse / words_n, fragExample } : null
       });
     }
   }
-  if (!raw.length) return [];
+  raw.diag = { baseline: bl, hasText, nUnits: units.length, cues: cueTotals(units, cues), metaUnits: metaIn.filter(Boolean).length + metaOut.filter(Boolean).length };
+  if (!raw.length) return raw;
 
-  const sMean = sortedCopy(raw.map((r) => r.mean)), sPeak = sortedCopy(raw.map((r) => r.peak)), sSd = sortedCopy(raw.map((r) => r.sd));
-  const sWps = sortedCopy(raw.map((r) => r.wps)), sScene = sortedCopy(raw.map((r) => r.scenesPerMin));
-  const hookW = settings.hook === 'off' ? 0 : settings.hook === 'strong' ? 0.24 : settings.hook === 'question' ? 0.16 : 0.13;
-  const qW = settings.hook === 'question' ? 0.12 : 0.03;
-  const sceneW = sceneRan ? (hasText ? 0.04 : 0.14) : 0;     // no cuts detected → the scene signal carries no weight at all
-  const W = hasText
-    ? { energy: 0.18, peak: 0.08, variation: 0.06, rate: 0.09, density: 0.06, hook: hookW, question: qW, cue: 0.13, info: 0.07, story: 0.05, scene: sceneW, complete: 0.10, fit: 0.04 }
-    : { energy: 0.34, peak: 0.16, variation: 0.14, rate: 0, density: 0.12, hook: 0, question: 0, cue: 0, info: 0, story: 0, scene: sceneW, complete: 0.06, fit: 0.04 };
-  const wsum = Object.values(W).reduce((a, b) => a + b, 0);
+  const hookW = settings.hook === 'off' ? 0 : settings.hook === 'strong' ? 0.42 : 0.34;
+  const qW = settings.hook === 'question' ? 0.26 : 0.14;
 
-  return raw.map((r) => {
+  for (const r of raw) {
     const per10 = (x) => (r.words_n ? x / (r.words_n / 10) : 0);
     const f = {
-      energy: rankIn(sMean, r.mean), peak: rankIn(sPeak, r.peak), variation: rankIn(sSd, r.sd),
-      rate: rankIn(sWps, r.wps), density: r.density,
+      energy: r.au.emph, variation: r.au.dyn,
+      rate: clamp(r.wps / 4, 0, 1), density: r.au.all ? r.au.cnt / r.au.all : 0,
       hook: hasText ? hookStrength(units[r.i], cues[r.i]) : 0,
       question: r.question ? (r.answered ? 1 : 0.6) : 0,
       emotion: clamp(per10(r.emo) / 1.2, 0, 1), surprise: clamp(per10(r.sur) / 0.8, 0, 1), funny: clamp(per10(r.fun) / 0.6, 0, 1),
       info: clamp(per10(r.inf) / 2.2, 0, 1), story: clamp(per10(r.sto) / 1.6, 0, 1),
-      scene: sceneRan ? rankIn(sScene, r.scenesPerMin) : 0, complete: clamp(r.complete - (r.contStart ? 0.35 : 0), 0, 1),
+      scene: sceneRan ? clamp(r.scenesPerMin / 8, 0, 1) : 0, complete: clamp(r.complete - (r.contStart ? 0.35 : 0), 0, 1),
       fit: clamp(1 - Math.abs(r.dur - ideal) / Math.max(1, (max - min)), 0, 1)
     };
     f.cue = Math.max(f.emotion, f.surprise, f.funny);
-    let total = 0;
-    for (const k of Object.keys(W)) total += (W[k] || 0) * (f[k] || 0);
-    // whole sentences in, whole sentences out; and trust the transcript only as far as the evidence allows
-    const boundary = 0.7 * r.endQ + 0.3 * r.startQ;
+    f.liftDb = r.au.lift;
     const relV = r.rel ? r.rel.value : 1;
-    const mult = (hasText ? 0.45 + 0.55 * boundary : 1) * (0.35 + 0.65 * relV);
-    f.boundary = boundary;
+    const textTrust = 0.35 + 0.65 * relV;                                   // text evidence from a suspect transcript counts for less
+    const activity = clamp((r.au.meanAll - bl.floor - 12) / 25, 0, 1);       // loudness-only mode: is anything happening in the audio at all?
+    r.content = hasText ? clamp(hookW * f.hook + qW * f.question + 0.34 * f.cue + 0.22 * f.info + 0.10 * f.story, 0, 1) * textTrust : 0;
+    const audioEv = hasText ? 0.28 * f.energy + 0.08 * f.variation : 0.45 * activity + 0.35 * f.energy + 0.10 * f.variation;
+    const sceneEv = sceneRan ? (hasText ? 0.12 : 0.2) * f.scene : 0;
+    r.evidence = clamp(r.content + audioEv + sceneEv, 0, 1);
+    // STRUCTURE only scales down: whole sentences in and out, a focused passage, no intro/outro chatter, a plausible transcript
+    const boundary = hasText ? 0.6 * r.endQ + 0.4 * r.startQ : 1;
+    let meta = 1;
+    if (r.metaFirst && f.hook < 0.55) meta *= 0.45;
+    if (r.outro) meta *= r.outroLast ? 0.4 : 0.75;
+    if (r.metaMid) meta *= 0.85;
+    const sprawl = hasText && (r.dur > 0.6 * max || (duration > 2 * min && r.dur > 0.55 * duration));   // a long clip must be interesting all the way through (needs a transcript to judge)
+    const focus = sprawl ? 0.55 + 0.45 * clamp(r.sustain / 0.6, 0, 1) : 1;
+    const pace = hasText && r.wps < 1.1 ? 0.85 : 1;                                      // dead air
+    const cohere = r.gapMax >= 2 ? 0.55 : r.gapMax >= 1.2 ? 0.85 : 1;                    // a long silence inside usually joins two separate moments
+    const mult = (hasText ? 0.3 + 0.7 * boundary : 1) * (0.6 + 0.4 * relV) * meta * focus * (0.85 + 0.15 * f.fit) * pace * cohere;
+    f.boundary = boundary; f.focus = focus; f.evidence = r.evidence; f.contentEv = r.content; f.sustain = r.sustain;
     if (r.rel) f.reliability = relV;
-    r.f = f; r.score = round(clamp((total / wsum) * mult, 0, 1) * 100, 1);
-    return r;
-  });
+    r.f = f; r.score = round(clamp(Math.pow(r.evidence, 0.9) * mult, 0, 1) * 100, 1);
+  }
+  return raw;
 }
 
-/* labels + human-readable reasons derived from the measured features */
+/* totals of the cue words actually present in the transcript (used to explain an empty result) */
+function cueTotals(units, cues) {
+  const t = { hookLines: 0, questions: 0, emotion: 0, surprise: 0, humour: 0, info: 0, story: 0 };
+  units.forEach((u, k) => {
+    if (HOOK_STARTS.some((re) => re.test(u.text.trim()))) t.hookLines++;
+    if (u.question) t.questions++;
+    t.emotion += cues[k].emotion; t.surprise += cues[k].surprise; t.humour += cues[k].funny; t.info += cues[k].info; t.story += cues[k].story;
+  });
+  for (const k of Object.keys(t)) t[k] = Math.round(t[k]);
+  return t;
+}
+
+/* the actual cue words found inside a clip (so a label can show its evidence) */
+function cueExamples(words, a, b) {
+  const out = { emotion: [], surprise: [], funny: [], info: [], story: [] }, add = (arr, t) => { if (!arr.includes(t) && arr.length < 4) arr.push(t); };
+  for (let k = a; k <= b && k < words.length; k++) {
+    const t = cleanTok(words[k].w);
+    if (EMOTION.has(t)) add(out.emotion, t); if (SURPRISE.has(t)) add(out.surprise, t); if (FUNNY.has(t)) add(out.funny, t); if (INFO.has(t)) add(out.info, t); if (STORY.has(t)) add(out.story, t);
+  }
+  return out;
+}
+
+/* labels + human-readable reasons derived from the measured evidence. A label appears only when its evidence is present. */
 export function explain(c, units, words, hasText) {
   const f = c.f, cats = [], reasons = [];
-  if (hasText && f.hook >= 0.55) { cats.push('Hook'); reasons.push('Strong opening line: “' + units[c.i].text.slice(0, 90) + (units[c.i].text.length > 90 ? '…' : '') + '”'); }
+  const ex = hasText ? cueExamples(words, units[c.i].i0, units[c.j].i1) : null;
+  const q = (arr) => ' (' + arr.map((x) => '“' + x + '”').join(', ') + ')';
+  if (hasText && f.hook >= 0.4) { cats.push('Hook'); reasons.push('Opens with a hook line: “' + units[c.i].text.slice(0, 90) + (units[c.i].text.length > 90 ? '…' : '') + '”'); }
   if (hasText && f.question >= 0.6) { cats.push('Question'); reasons.push(f.question === 1 ? 'Poses a question and answers it within the clip' : 'Opens with a question'); }
-  if (f.funny >= 0.45) { cats.push('Funny'); reasons.push('Humour or laughter cues in the speech'); }
-  if (f.surprise >= 0.45) { cats.push('Surprising'); reasons.push('Surprise / disbelief wording'); }
-  if (f.emotion >= 0.5) { cats.push('Emotional'); reasons.push('Emotionally charged wording'); }
-  if (f.info >= 0.55) { cats.push('Informative'); reasons.push('Dense with explanations, steps or figures'); }
-  if (f.story >= 0.5) { cats.push('Story'); reasons.push('Narrative storytelling structure'); }
-  if (f.energy >= 0.85 || f.peak >= 0.9) { cats.push('Energetic'); reasons.push('Loud, energetic delivery (top ' + Math.max(5, Math.round((1 - Math.max(f.energy, f.peak)) * 100)) + '% of this video)'); }
-  if (c.sceneRan && c.cuts > 0 && f.scene >= 0.85) reasons.push(c.cuts + ' scene cut' + (c.cuts === 1 ? '' : 's') + ' detected in the picture');
-  if (hasText && f.complete >= 0.9 && c.endQ === 1 && c.startQ === 1) reasons.push('Starts and ends cleanly on a sentence and a pause');
-  if (!cats.length) cats.push(hasText ? 'Highlight' : 'Active moment');
-  if (!reasons.length) reasons.push('Best overall balance of audio energy and speech among the candidates');
-  return { categories: [...new Set(cats)].slice(0, 3), reasons: reasons.slice(0, 4), caveats: caveatsFor(c, units, words, hasText) };
+  if (hasText && f.funny >= 0.3 && ex.funny.length) { cats.push('Funny'); reasons.push('Humour wording' + q(ex.funny)); }
+  if (hasText && f.surprise >= 0.3) { cats.push('Surprising'); reasons.push('Surprise / disbelief wording' + (ex.surprise.length ? q(ex.surprise) : '')); }
+  if (hasText && f.emotion >= 0.3 && ex.emotion.length) { cats.push('Emotional'); reasons.push('Emotionally charged wording' + q(ex.emotion)); }
+  if (hasText && f.info >= 0.35) { cats.push('Informative'); reasons.push('Explanations, steps or figures' + (ex.info.length ? q(ex.info) : '')); }
+  if (hasText && f.story >= 0.35) { cats.push('Story'); reasons.push('Narrative wording' + (ex.story.length ? q(ex.story) : '')); }
+  if (c.au.emph >= 0.6) { cats.push('Energetic'); reasons.push('Delivered about ' + c.au.lift.toFixed(1) + ' dB louder than the normal speech level of this video'); }
+  else if (c.au.dyn >= 0.6) reasons.push('More varied delivery than the rest of this video');
+  if (c.sceneRan && c.cuts > 0 && f.scene >= 0.3) { cats.push('Visual'); reasons.push(c.cuts + ' scene cut' + (c.cuts === 1 ? '' : 's') + ' detected in the picture'); }
+  if (hasText && c.endQ === 1 && c.startQ === 1) reasons.push('Starts and ends cleanly on a sentence and a pause');
+  if (!hasText) reasons.push('Picked from sound activity only: there is no transcript, so what is said is unknown');
+  if (!cats.length) cats.push(hasText ? 'Candidate' : 'Active moment');
+  if (!reasons.length) reasons.push('Some evidence, but no strong cue');
+  return { categories: pickLabels([...new Set(cats)]), reasons: reasons.slice(0, 6), caveats: caveatsFor(c, units, words, hasText) };
+}
+
+/* at most 5 labels; the delivery/picture labels (Energetic, Visual) are measured evidence and are never the ones dropped */
+function pickLabels(cats) {
+  const delivery = cats.filter((c) => c === 'Energetic' || c === 'Visual'), content = cats.filter((c) => c !== 'Energetic' && c !== 'Visual');
+  return content.slice(0, 5 - delivery.length).concat(delivery);
 }
 
 /* honest warnings shown next to a clip: only things that were measured */
 function caveatsFor(c, units, words, hasText) {
   const out = [];
-  if (!hasText) return out;
+  if (!hasText) { out.push('No transcript: loudness-only pick.'); return out; }
   const last = units[c.j], first = units[c.i];
   if (c.endQ === 0) out.push('May end mid-sentence (the last word is “' + last.text.trim().split(/\s+/).pop() + '”).');
   else if (c.endQ < 1) out.push('Ends at a pause rather than a full stop.');
   if (c.startQ === 0) out.push('May start mid-sentence.');
   else if (c.startQ < 1) out.push('Starts with a connecting word (“' + first.text.trim().split(/\s+/)[0] + '”), so it may begin mid-thought.');
+  if (c.metaFirst) out.push('Opens with intro talk (“' + first.text.slice(0, 40) + '…”).');
+  if (c.outro) out.push('Contains a sign-off (“thank you”, “bye”, “that’s all”).');
   const r = c.rel;
   if (r && r.value < 0.75) {
     const pct = (x) => Math.round(x * 100) + '%', parts = [];
@@ -313,6 +412,8 @@ function caveatsFor(c, units, words, hasText) {
     if (r.loop >= 0.2) parts.push('repeated words (a common recognizer failure)');
     if (r.low >= 0.2) parts.push('the recognizer was unsure about ' + pct(r.low) + ' of the words');
     if (r.odd >= 0.2) parts.push('words with implausible lengths');
+    if (r.frag > 0) parts.push('broken word fragments (“' + (r.fragExample || '') + '”)');
+    if (r.lowFn > 0) parts.push('a passage with almost no ordinary function words, typical of garbled text');
     out.push('Transcript may be unreliable here' + (parts.length ? ': ' + parts.join('; ') : ' (several weak signals)') + '.');
   }
   return out;
@@ -341,48 +442,79 @@ export function refineBounds(c, units, words, duration, maxLen) {
   return { start: rs, end: re };
 }
 
+/* Why a candidate does not qualify (first failing gate), or null if it does. tier: 'strong' | 'weak' */
+function failReason(c, p, hasText, tier) {
+  if (c.evidence < p.minEv) return 'evidence';
+  if (c.score < p.minScore) return 'score';
+  if (hasText) {
+    if (c.content < p.minContent) return 'content';                       // loudness (or structure) alone is never enough when there is a transcript
+    if (c.startQ < 1 || c.metaFirst) return 'start';                      // starts on a connecting word, mid-sentence, or intro talk
+    if (tier === 'strong' ? c.endQ < 1 : c.endQ < 0.55) return 'end';     // strong clips end on a finished sentence
+    if (tier === 'weak' && c.rel && c.rel.value < 0.5) return 'reliability';
+  }
+  return null;
+}
+
 export function selectClips(cands, { units, words, duration, settings }) {
   const hasText = words && words.length > 0;
-  const prof = INTENSITY[settings.intensity];
+  const prof = INTENSITY[settings.intensity], loose = INTENSITY.aggressive;
   const ordered = [...cands].sort((a, b) => b.score - a.score || a.s - b.s);
-  const chosen = [], rest = [];
+  const chosen = [], rest = [], weakPicks = [];
   const taken = [];
   const maxPool = settings.numClips + 24;
-  for (const c of ordered) {
-    if (chosen.length + rest.length >= maxPool) break;
-    if (c.score < prof.minScore) break;
-    const text = hasText ? units.slice(c.i, c.j + 1).map((u) => u.text).join(' ') : '';
-    const toks = tokenSet(text);
-    let clash = false;
+  const clashes = (c, toks, p) => {
     for (const t of taken) {
       const ov = Math.min(c.e, t.e) - Math.max(c.s, t.s);
       const shorter = Math.min(c.e - c.s, t.e - t.s);
-      if (ov > prof.overlap * shorter) { clash = true; break; }
-      if (Math.max(0, Math.max(c.s, t.s) - Math.min(c.e, t.e)) < prof.gap && ov > -prof.gap) { clash = true; break; }
-      if (hasText && jaccard(toks, t.toks) > prof.sim) { clash = true; break; }
+      if (ov > p.overlap * shorter) return true;
+      if (Math.max(0, Math.max(c.s, t.s) - Math.min(c.e, t.e)) < p.gap && ov > -p.gap) return true;
+      if (hasText && jaccard(toks, t.toks) > p.sim) return true;
     }
-    if (clash) continue;
+    return false;
+  };
+  const textOf = (c) => (hasText ? units.slice(c.i, c.j + 1).map((u) => u.text).join(' ') : '');
+  // 1. STRONG: real evidence, whole sentences, no connecting-word start
+  for (const c of ordered) {
+    if (chosen.length + rest.length >= maxPool) break;
+    if (failReason(c, prof, hasText, 'strong')) continue;
+    const toks = tokenSet(textOf(c));
+    if (clashes(c, toks, prof)) continue;
     taken.push({ s: c.s, e: c.e, toks });
     (chosen.length < settings.numClips ? chosen : rest).push(c);
   }
-  const build = (c, idx) => {
+  // 2. WEAKER (kept apart, labelled): some evidence and a clean start, but a strong gate is missed. Never padded to reach the requested count.
+  const room = Math.max(0, Math.min(settings.numClips - chosen.length, 3));
+  if (hasText) for (const c of ordered) {
+    if (weakPicks.length >= room) break;
+    if (!failReason(c, prof, hasText, 'strong')) continue;               // already a strong candidate (just not chosen)
+    if (failReason(c, loose, hasText, 'weak')) continue;
+    const toks = tokenSet(textOf(c));
+    if (clashes(c, toks, loose)) continue;
+    taken.push({ s: c.s, e: c.e, toks });
+    weakPicks.push(c);
+  }
+  const build = (c, idx, tier, id) => {
     const b = refineBounds(c, units, words, duration, settings.maxDuration);
     const ex = explain(c, units, words, hasText);
-    const text = hasText ? units.slice(c.i, c.j + 1).map((u) => u.text).join(' ') : '';
+    const text = textOf(c);
     return {
-      id: 'c' + (idx + 1), rank: idx + 1, start: b.start, end: b.end, duration: round(b.end - b.start, 2), score: c.score,
+      id, rank: idx + 1, tier, start: b.start, end: b.end, duration: round(b.end - b.start, 2), score: c.score, evidence: round(c.evidence, 2),
       categories: ex.categories, reasons: ex.reasons, caveats: ex.caveats,
       title: hasText ? titleFrom(units[c.i].text) : 'Moment at ' + clock(b.start),
       transcript: text, hook: hasText ? units[c.i].text : '',
       signals: Object.fromEntries(Object.entries(c.f).map(([k, v]) => [k, round(v, 2)])), seed: { i: c.i, j: c.j }
     };
   };
-  // final guard: whatever the padding did, no two returned clips may overlap (best-scored wins, ranks renumbered)
-  const all = chosen.concat(rest).map((c, k) => build(c, k));
+  // final guard: whatever the padding did, no two returned clips may overlap (strong first, best-scored wins, ranks renumbered)
+  const tierName = hasText ? 'strong' : 'loudness-only';
+  const all = chosen.concat(rest).map((c, k) => build(c, k, tierName, 'c' + (k + 1)));
   const kept = [], spill = [];
   for (const c of all) (kept.length < settings.numClips && !kept.some((o) => Math.min(o.end, c.end) > Math.max(o.start, c.start)) ? kept : spill).push(c);
   const renum = (arr, off) => arr.map((c, k) => Object.assign(c, { id: 'c' + (off + k + 1), rank: off + k + 1 }));
-  return { clips: renum(kept, 0), pool: renum(spill, kept.length) };
+  const weak = [];
+  weakPicks.map((c, k) => build(c, kept.length + k, 'weak', 'w' + (k + 1))).forEach((c) => { if (![...kept, ...weak].some((o) => Math.min(o.end, c.end) > Math.max(o.start, c.start))) weak.push(c); });
+  weak.forEach((c, k) => { c.id = 'w' + (k + 1); c.rank = kept.length + k + 1; });
+  return { clips: renum(kept, 0), pool: renum(spill, kept.length), weak };
 }
 const clock = (s) => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
 function titleFrom(text) {
@@ -392,16 +524,52 @@ function titleFrom(text) {
 }
 
 /*
-  analyzeVideo → { mode, clips, pool, stats }
+  analyzeVideo → { mode, clips, weak, pool, stats }
   mode "transcript" (words available) or "audio-visual" (no transcript)
+  clips : STRONG highlights (tier "strong"), or — without a transcript — loudness-only picks (tier "loudness-only"). May be empty.
+  weak  : weaker candidates (tier "weak"): some evidence, a strong gate missed. Never used to pad the list.
+  stats.why : plain-language reasons, from measured numbers, when no strong clip was found.
 */
 export function analyzeVideo({ words, loudness, scenes, duration, settings }) {
   const hasText = Array.isArray(words) && words.length >= 5;
   const units = hasText ? buildUnits(words) : buildAudioUnits(loudness, duration);
-  if (!units.length) return { mode: hasText ? 'transcript' : 'audio-visual', clips: [], pool: [], stats: { units: 0, candidates: 0, note: 'No speech or sound activity was found in this video.' } };
+  const mode = hasText ? 'transcript' : 'audio-visual';
+  if (!units.length) return { mode, clips: [], weak: [], pool: [], stats: { units: 0, candidates: 0, note: 'No speech or sound activity was found in this video.', why: ['No speech or sound activity was found in this video.'] } };
   const cands = scoreCandidates({ units, words: hasText ? words : [], loudness, scenes, duration, settings });
-  const { clips, pool } = selectClips(cands, { units, words: hasText ? words : [], duration, settings });
-  return { mode: hasText ? 'transcript' : 'audio-visual', clips, pool, stats: { units: units.length, candidates: cands.length, words: hasText ? words.length : 0, scenes: (scenes || []).length, scenesUsed: Array.isArray(scenes) && scenes.length > 0, windows: loudness.rmsDb.length } };
+  const { clips, pool, weak } = selectClips(cands, { units, words: hasText ? words : [], duration, settings });
+  const stats = { units: units.length, candidates: cands.length, words: hasText ? words.length : 0, scenes: (scenes || []).length, scenesUsed: Array.isArray(scenes) && scenes.length > 0, windows: loudness.rmsDb.length };
+  const d = cands.diag;
+  if (d) {
+    const prof = INTENSITY[settings.intensity], tally = { evidence: 0, score: 0, content: 0, start: 0, end: 0 };
+    let bestLift = null, bestEv = 0;
+    for (const c of cands) { const fr = failReason(c, prof, hasText, 'strong'); if (fr && tally[fr] !== undefined) tally[fr]++; if (bestLift === null || c.au.lift > bestLift) bestLift = c.au.lift; if (c.evidence > bestEv) bestEv = c.evidence; }
+    stats.evidence = { baselineDb: d.baseline.base === null ? null : round(d.baseline.base, 1), spreadDb: round(d.baseline.spread, 1), bestLiftDb: bestLift === null ? null : round(bestLift, 1), bestEvidence: round(bestEv, 2), cues: d.cues, introOutroUnits: d.metaUnits, rejectedBy: tally };
+    if (!clips.length) stats.why = whyNone(stats.evidence, hasText, tally, cands.length, stats.scenesUsed);
+  }
+  return { mode, clips, weak, pool, stats };
+}
+
+function whyNone(ev, hasText, tally, nCands, scenesUsed) {
+  const why = [];
+  if (!nCands) {
+    why.push('No passage of the requested length could be built: the speech and pauses found do not form a stretch of that length with whole sentences' + (hasText ? ' (a long run of words with no sentence ending, or a pause of more than 6 s, ends a passage).' : '.'));
+    why.push(scenesUsed ? 'Scene cuts were detected, but a clip cannot be built from them alone.' : 'No scene cuts were available (see “Scene detection” for whether it ran).');
+    return why;
+  }
+  if (ev.baselineDb === null) why.push('There is too little speech-level sound to judge how it is delivered.');
+  else if (ev.bestLiftDb < 3) why.push('The delivery is steady: the speech level varies only about ' + ev.spreadDb + ' dB, and no passage is clearly louder or more emphatic than the rest (the best is ' + (ev.bestLiftDb >= 0 ? '+' : '') + ev.bestLiftDb + ' dB above normal).');
+  else why.push('The most emphatic passage is only ' + ev.bestLiftDb + ' dB above this video’s normal speech level' + (hasText ? ', and loudness alone is never treated as a highlight.' : '.'));
+  if (hasText) {
+    const c = ev.cues, found = [];
+    if (c.hookLines) found.push(c.hookLines + ' hook line(s)'); if (c.questions) found.push(c.questions + ' question(s)');
+    if (c.emotion) found.push(c.emotion + ' emotion cue(s)'); if (c.surprise) found.push(c.surprise + ' surprise cue(s)'); if (c.humour) found.push(c.humour + ' humour cue(s)');
+    if (c.info) found.push(c.info + ' explanation/number cue(s)'); if (c.story) found.push(c.story + ' narrative cue(s)');
+    why.push(found.length ? 'Cues in the transcript: ' + found.join(', ') + ' — too few or too scattered to make a passage stand out.' : 'The transcript has no hook line, question, emotion, surprise, humour, step/number or story wording.');
+    if (ev.introOutroUnits) why.push(ev.introOutroUnits + ' line(s) are intro or sign-off talk (“today I’m going to…”, “thank you”, “bye”), which are not clipped.');
+    if (tally.start + tally.end) why.push('Some passages that had a little evidence were rejected because they start on a connecting word (“so”, “and”, “but”…) or end mid-sentence.');
+  }
+  why.push(scenesUsed ? 'Scene cuts were detected, but not enough to carry a clip.' : 'No scene cuts were available (see “Scene detection” for whether it ran).');
+  return why;
 }
 
 /* next-best distinct alternative for one clip (the "regenerate" button) */

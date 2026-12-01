@@ -1,7 +1,7 @@
 // Quality-pass tests (written from the real-device feedback on IMG_4714.mov). All data below is FIXTURE data, labelled as such.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { analyzeVideo, normalizeSettings } from '../analyze.js';
+import { analyzeVideo, normalizeSettings, buildUnits, scoreCandidates, explain } from '../analyze.js';
 import { loudnessFromPcm } from '../loudness.js';
 import { checkClips } from '../checks.js';
 
@@ -41,15 +41,16 @@ test('clips end on a finished sentence, never on a dangling word, dash or a forc
   }
   assert.ok(r.clips.some((c) => /biggest mistake/.test(c.transcript)), 'the clean hook moment is offered');
 });
-test('a candidate that ends on a sentence beats the same speech cut mid-sentence', () => {
+test('a passage that stops mid-sentence is not offered as a highlight; the same speech ending on a full stop is', () => {
   // identical audio; only the wording of the end differs
   const a = say('Wait, what is the biggest mistake everyone makes with money? The secret is simple and I could not believe how crazy it was!', 2);
   const b = say('Wait, what is the biggest mistake everyone makes with money? The secret is simple and I could not believe how crazy it was and the', 2);
   const spans = [[2, 14, 0.3]];
   const ra = run(a, spans, 20, { minDuration: 8, maxDuration: 16 }), rb = run(b, spans, 20, { minDuration: 8, maxDuration: 16, intensity: 'aggressive' });
-  assert.ok(ra.clips[0] && rb.clips[0]);
-  assert.ok(ra.clips[0].score > rb.clips[0].score, 'clean end scores higher: ' + ra.clips[0].score + ' vs ' + rb.clips[0].score);
-  assert.ok(rb.clips[0].caveats.some((x) => /sentence|cut/i.test(x)), 'dangling end is disclosed');
+  assert.ok(ra.clips[0] && ra.clips[0].tier === 'strong', 'the clean version is a strong clip');
+  assert.equal(rb.clips.length, 0, 'the dangling version is not a strong clip, even when picky is off');
+  assert.ok(rb.weak.every((x) => x.caveats.some((m) => /sentence|cut/i.test(m))), 'anything offered from it discloses the cut');
+  assert.ok(rb.stats.evidence.rejectedBy.end >= 1, 'it was rejected because of the ending: ' + JSON.stringify(rb.stats.evidence.rejectedBy));
 });
 
 /* ---------- 2. transcript reliability ---------- */
@@ -72,12 +73,14 @@ test('without confidence data: words timed over near-silence are treated as susp
   assert.ok(ghost && ghost.signals.reliability < 0.4, 'words on silence: ' + ghost.signals.reliability);
   assert.ok(ghost.caveats.some((x) => /silence|quiet|unreliable/i.test(x)));
 });
-test('repetition loops (a classic recognizer failure) are flagged', () => {
+test('repetition loops (a classic recognizer failure) are never offered, and are flagged as unreliable', () => {
   const loop = say('thank you thank you thank you thank you thank you thank you thank you thank you thank you thank you thank you thank you.', 2);
-  const c = run(loop, [[2, 14, 0.3]], 20, { minDuration: 5, maxDuration: 15, intensity: 'aggressive' }).clips[0];
-  assert.ok(c, 'still reported, but flagged');
-  assert.ok(c.signals.reliability < 0.5, 'reliability ' + c.signals.reliability);
-  assert.ok(c.caveats.some((x) => /repeat|loop|unreliable/i.test(x)));
+  const r = run(loop, [[2, 14, 0.3]], 20, { minDuration: 5, maxDuration: 15, intensity: 'aggressive' });
+  assert.equal(r.clips.length, 0); assert.equal(r.weak.length, 0, 'a repeated phrase is not a highlight');
+  const units = buildUnits(loop), loud = loudnessFromPcm(pcmOf(20, [[2, 14, 0.3]]), RATE);
+  const cands = scoreCandidates({ units, words: loop, loudness: loud, scenes: [], duration: 20, settings: S(20, { minDuration: 5, maxDuration: 15 }) });
+  assert.ok(cands.length && cands.every((c) => c.rel.value < 0.5), 'reliability ' + cands.map((c) => c.rel.value));
+  assert.ok(explain(cands[0], units, loop, true).caveats.some((x) => /repeat|loop|unreliable/i.test(x)));
 });
 test('the page makes no claim to detect every transcription error: normal clean speech has no caveats', () => {
   const c = run(say(hook, 2), [[2, 17, 0.3]], 25, { minDuration: 8, maxDuration: 20 }).clips[0];
@@ -99,8 +102,8 @@ test('real scene cuts → the reason appears only for clips that actually contai
   const words = [].concat(say('The meeting was moved to the second floor, so we all walked over together and sat down at the long table by the window.', 2), say('Hold on, why does nobody ever tell you the worst habit that quietly ruins your health? The answer is simple, and honestly it shocked me!', 30));
   const cuts = [3, 4.5, 6, 7.2, 8.5, 10, 11.5, 13, 14.5, 16];          // all inside the first moment
   const r = run(words, [[2, 17, 0.3], [30, 45, 0.3]], 50, { minDuration: 8, maxDuration: 20, numClips: 2 }, cuts);
-  const first = r.clips.find((c) => c.start < 10), second = r.clips.find((c) => c.start > 25);
-  assert.ok(first && second);
+  const first = r.clips.concat(r.weak).find((c) => c.start < 10), second = r.clips.find((c) => c.start > 25);
+  assert.ok(first && second, 'the dull cut-heavy moment may be listed as weaker, the hook moment is a strong clip');
   const inside = cuts.filter((t) => t >= first.start - 0.5 && t <= first.end).length;
   assert.ok(inside >= 3 && inside < cuts.length, 'the clip covers only part of the cuts: ' + inside);
   assert.ok(first.reasons.some((x) => x === inside + ' scene cuts detected in the picture'), 'real count ' + inside + ' in ' + JSON.stringify(first.reasons));
