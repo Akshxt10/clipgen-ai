@@ -82,6 +82,15 @@ Zero cuts does not mean nothing visual happened, so `scenes.js` now also measure
 - **Combined, never alone.** It adds a modest amount of evidence next to speech and audio evidence. A clip still needs speech content evidence (the content gate), a clean start and end, and the same intro/sign-off, connecting-word, length and no-overlap rules. A fixture passage that is only a *weaker* candidate on speech alone becomes a *strong* clip when the picture is clearly busier than usual at that moment; the same passage stays weaker when the picture is uniformly busy, flashes once, or is busy somewhere else. Boring speech with a busy picture is still "no strong highlights", and the reason says so.
 - Status stays honest: ran / ran partly / not run (reason) / failed / turned off. Picture data is passed to scoring only if the step really ran. Tested in headless Chromium on synthetic videos with known motion, hard cuts, a cross-fade, a pan and a static picture. **iPhone Safari is still untested for this.**
 
+### Best coherent segments (after the fifth iPhone run: 83 words, flat narration, 0 strong / 0 weaker)
+A narrated, even-toned video can be perfectly usable and still have no *dramatic* highlight. The strong-highlight bar is **unchanged**. When **no strong highlight exists** (and there is a transcript) the page now adds a **separate** section, "Best coherent segments", chosen by `coherentSegments()` in `analyze.js`:
+- **What it looks for** (counted from the transcript, with the words shown as evidence): events moving forward (`then`, `walks`, `pauses`…), an arrival or reveal (`comes`, `finds`, `speaks`…), description (sensory / scene wording, `-ly` manner words), useful information (steps, figures), or a question that is answered. A passage needs at least one of these, one subject carried from sentence to sentence (shared words or a pronoun that picks the thread up), and whole sentences.
+- **What it refuses**: intro talk ("Today I am going to…", "let's start"), sign-offs ("that's all for today", "thank you", "bye"), a start on a connecting word (`so`, `and`…) or on a pronoun that points back at something unseen ("He is close…"), an ending that is not a full stop, filler or near-silent stretches, pauses over 3.5 s, a garbled sentence at either edge, and anything over 70 % of the video. It picks passages by average quality, not length, so the longest passage is not favoured.
+- **Not evidence here**: loudness and picture activity (a test proves the same text gives identical segments whether the audio is flat, loud or swelling).
+- **Confidence is "low" or "medium", never "high"**, with the reason shown. The recognizer gives no per-word confidence (none is invented). Confidence drops to low when: the smaller `tiny.en` model was used, a sentence inside shows garbling signs (broken fragments, near-silent word timing, repeats, almost no ordinary words), the passage is shorter than your minimum, or there is only one clear kind of content. A segment shorter than your minimum (down to half of it, at least 6 s) is allowed but says so.
+- **Honest labels**: the section says these are not highlights and that nothing is unusually emotional, surprising or emphatic. If a transcript is largely garbled, or every passage fails these rules, nothing is listed and the verdict explains why. A weaker candidate sitting on a coherent segment is not listed twice. One clip is still exported at a time; memory protections are unchanged.
+- Tests: `tests/coherent.test.mjs` (the real 82-word transcript as a regression fixture with generated, varied timings — no expected timestamps are hard-coded). **Whether these segments are good on your iPhone is not verified until you test it.**
+
 ## Memory safety and crash recovery (after a real-iPhone run stopped during “Recognize your speech”)
 The cause on that phone is NOT confirmed (the sandbox cannot see iPhone memory). Two likely contributors were removed, and recovery was added:
 - The video engine stays loaded while Whisper loads → it is now released right after the audio is extracted.
@@ -101,7 +110,7 @@ The cause on that phone is NOT confirmed (the sandbox cannot see iPhone memory).
   Whether they are good highlights is your call (the page asks).
 - English cue lists (hooks, emotions …). Other languages fall back mostly to loudness/rate.
 - Scene detection only sees that the picture changed; whether it works on iPhone Safari is unconfirmed until you test it.
-- If nothing qualifies, the page says "No strong highlights found" with reasons. Settings are never relaxed and the list is never padded.
+- If nothing qualifies, the page says "No strong highlights found" with reasons (when there is a transcript it may then list **best coherent segments**, clearly labelled as not highlights). Settings are never relaxed and the list is never padded.
 - If no usable transcript, it uses loudness only and labels the result.
 - Window is capped at 600 s per run; recognition speed on a phone is measured by the report, not assumed.
 - Chunk-border words: a word cut by a part border can lose its tail; cuts are placed in pauses to make this rare.
@@ -112,6 +121,7 @@ The cause on that phone is NOT confirmed (the sandbox cannot see iPhone memory).
   Also: offset start, nothing recognized, short clip, silent video, blocked CDN, no audio track, the real 82-word transcript, scene detection ran / could not run / turned off.
 - `selection.test.mjs`: the real 82-word transcript and the edge cases (long opening, quiet-but-meaningful, loud-but-uninteresting, connecting-word start, garbled text, no-good-highlight, scene cuts alone).
 - `visual.test.mjs`: picture activity combined with speech/audio (steady narration + busy picture, uniform/flash/elsewhere activity, static picture, no transcript, intro/sign-off, connecting words, no useful moments, the exact 82-word transcript).
+- `coherent.test.mjs`: the coherent-segments fallback (real transcript regression, loudness independence, garbled / filler / intro-only inputs, separation from strong clips).
 - `scenes.test.mjs`: cut detection, failure/partial/cancel paths with a fake browser, and the real sampler in Chromium on synthetic videos.
 Real Whisper recognition and the quality of picks on real content are **not** testable in the sandbox.
 

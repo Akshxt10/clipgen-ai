@@ -257,20 +257,31 @@ test('the real iPhone transcript (82 words, 45 s narration): no forced clip, mea
   const { page } = await newPage(ctx, { recognizer: 'report', source: reportSrc });
   await runIt(page, reportSrc, { lenSec: 45, minLen: 10, maxLen: 30, numClips: 3 });
   const verdict = (await page.textContent('#verdict')).replace(/\s+/g, ' ');
-  const r = await page.evaluate(() => { const x = window.__highlightsTest.run; return { n: x.clips.length, weak: x.weak.length, all: x.all, words: x.words.length, check: x.check, scene: x.scene && { ran: x.scene.ran, status: x.scene.status, cuts: x.scene.cuts.length }, why: x.analysis.stats.why }; });
+  const r = await page.evaluate(() => { const x = window.__highlightsTest.run; return { n: x.clips.length, weak: x.weak.length, coh: x.coherent, all: x.all, words: x.words.length, check: x.check, scene: x.scene && { ran: x.scene.ran, status: x.scene.status, cuts: x.scene.cuts.length }, why: x.analysis.stats.why }; });
   console.log('REAL-TRANSCRIPT VERDICT:', verdict.slice(0, 420), JSON.stringify(r.scene));
   assert.equal(r.words, 82);
   assert.equal(r.n, 0, 'no strong highlight: a flat, loud narration with intro and sign-off is not a highlight');
-  assert.match(verdict, /No strong highlights found/);
+  assert.match(verdict, /^No strong highlights/);
   assert.ok(Array.isArray(r.why) && r.why.length >= 2 && r.why.every((x) => x.length > 20), 'measured reasons are given');
   assert.ok(!r.all.some((c) => c.start < 1 && c.end > 20), 'the opening is not returned as one long clip');
   assert.ok(!r.all.some((c) => c.categories.includes('Energetic')), 'nothing is called Energetic without evidence');
-  assert.ok(r.all.every((c) => c.tier === 'weak'), 'anything listed is labelled weaker');
+  assert.ok(r.all.every((c) => c.tier === 'weak' || c.tier === 'coherent'), 'anything listed is labelled weaker or coherent, never strong');
+  // the fallback section: separate, honestly labelled, never the intro / sign-off / whole video / a connecting-word start
+  assert.ok(r.coh.length >= 1, 'a coherent segment is offered for this narrated video');
+  for (const c of r.coh) {
+    assert.ok(!/today i am going|let's start|thank you|bye|that's all/i.test(c.transcript), c.transcript.slice(0, 50));
+    assert.ok(c.duration < 32 && !/^(so|he|she|they|it)\b/i.test(c.transcript));
+    assert.ok(['low', 'medium'].includes(c.confidence));
+  }
+  assert.match(verdict, /best coherent segment/i); assert.match(verdict, /not guaranteed/i);
+  assert.equal(await page.locator('#clips h3', { hasText: 'Best coherent segments' }).count(), 1);
+  assert.equal(await page.locator('#clips h3', { hasText: 'Strong highlights' }).count(), 0, 'no strong section is shown');
+  assert.match(await page.textContent('#clips'), /not highlights/i); assert.match(await page.textContent('#clips'), /(Low|Medium) confidence/);
   assert.equal(r.check.ok, true, JSON.stringify(r.check.problems));
   assert.equal(r.scene.ran, true); assert.match(await page.textContent('#verdict'), /Scene detection ran:/);
   assert.equal(await page.locator('.clip').count(), r.all.length);
   const rep = await page.inputValue('#report');
-  assert.match(rep, /WHY NO STRONG HIGHLIGHT: /); assert.match(rep, /EVIDENCE: \{/); assert.match(rep, /SCENE DETECTION: ran: \d+ pictures/);
+  assert.match(rep, /WHY NO STRONG HIGHLIGHT: /); assert.match(rep, /COHERENT SEGMENT \((low|medium) confidence\) #1 /); assert.match(rep, /COHERENT SEGMENTS \(fallback, not highlights\)/); assert.match(rep, /EVIDENCE: \{/); assert.match(rep, /SCENE DETECTION: ran: \d+ pictures/);
   assert.match(rep, /not provided by this recognizer \(none is invented\)/);
   for (const c of r.all) assert.ok(rep.includes('FULL TEXT: “' + c.transcript + '”'));
   assert.match(rep, /TRANSCRIPT: Today I am going to start this chapter/);

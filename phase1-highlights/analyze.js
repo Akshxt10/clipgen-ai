@@ -26,7 +26,7 @@
   no ordinary function words. Text evidence from a passage that trips them counts for less. It will not catch an ordinary
   mis-hearing ("soil" for "so").
 */
-import { HOOK_STARTS, HOOK_WORDS, EMOTION, SURPRISE, SURPRISE_PHRASES, FUNNY, LAUGH_MARKERS, INFO, STORY, STORY_PHRASES, NUMBER, CONTINUATION_START, STOPWORDS, DANGLING_END, META_INTRO, META_OUTRO, ABBREVIATIONS, INITIAL, normWord } from './lexicon.js';
+import { HOOK_STARTS, HOOK_WORDS, EMOTION, SURPRISE, SURPRISE_PHRASES, FUNNY, LAUGH_MARKERS, INFO, STORY, STORY_PHRASES, NUMBER, CONTINUATION_START, STOPWORDS, DANGLING_END, META_INTRO, META_OUTRO, ABBREVIATIONS, INITIAL, PROGRESS, ARRIVAL, ARRIVAL_PHRASES, DESCRIBE, LY_NOT_ADVERB, FILLER_WORDS, BACKREF_START, normWord } from './lexicon.js';
 import { clamp, round } from './util-lite.js';
 
 export const PLATFORM_PRESETS = {
@@ -559,19 +559,184 @@ function titleFrom(text) {
   return cut.charAt(0).toUpperCase() + cut.slice(1);
 }
 
+
+/* ---------- 7. best coherent segments (the fallback tier) ----------
+   Used only when NO strong highlight exists. It does not look for excitement. It looks for passages that would stand on their own if posted:
+   whole sentences, one subject carried through, something actually happening or being described or explained, no intro / sign-off / filler,
+   and a transcript that is not obviously garbled. Loudness and picture activity are NOT used (a steady voice or a busy picture proves nothing
+   about whether a passage is worth posting). Every segment is labelled "coherent segment" with a confidence of "low" or "medium" — never "high",
+   because nothing here is evidence that viewers will care — and carries the measured reasons and caveats.
+   The recognizer gives no per-word confidence, so transcript trust comes only from the indirect checks in unitReliability(). */
+const stemOf = (t) => (t.length > 5 ? t.replace(/(ing|ed|es|ly|s)$/, '') : t.replace(/s$/, ''));
+function unitFacts(u, words, rel) {
+  const ws = u.i0 >= 0 ? words.slice(u.i0, u.i1 + 1) : [];
+  const toks = ws.map((w) => cleanTok(w.w)).filter(Boolean);
+  const content = toks.filter((t) => !STOPWORDS.has(t) && !FILLER_WORDS.has(t) && t.length > 2);
+  let progress = 0, arrival = 0, describe = 0, info = 0;
+  for (let k = 0; k < toks.length; k++) {
+    const t = toks[k];
+    if (PROGRESS.has(t)) progress++;
+    if (ARRIVAL.has(t)) arrival++;
+    if (DESCRIBE.has(t) || (t.length > 4 && t.endsWith('ly') && !LY_NOT_ADVERB.has(t))) describe++;
+    if (INFO.has(t)) info++;
+  }
+  if (NUMBER.test(u.text)) info++;
+  for (const re of STORY_PHRASES) if (re.test(u.text)) progress++;
+  for (const re of ARRIVAL_PHRASES) if (re.test(u.text)) arrival++;
+  const fillerShare = toks.length ? toks.filter((t) => FILLER_WORDS.has(t)).length / toks.length : 1;
+  const filler = u.n <= 3 || content.length < 2 || fillerShare >= 0.34;
+  const garbled = !!rel && (rel.frag > 0 || rel.lowFn > 0 || rel.loop > 0 || (u.n && rel.silent / u.n >= 0.3) || (u.n && rel.sum / u.n < 0.5));
+  const meta = META_INTRO.some((re) => re.test(u.text.trim())) || (u.n <= 9 && META_OUTRO.some((re) => re.test(u.text.trim())));
+  return { n: u.n, toks, content, stems: new Set(content.map(stemOf)), progress, arrival, describe, info, filler, garbled, meta, backref: BACKREF_START.test(u.text.trim()), cont: CONTINUATION_START.test(u.text.trim()), words: ws };
+}
+
+const COHERENT_MIN = { conservative: 42, balanced: 34, aggressive: 28 };
+export function coherentSegments({ units, words, loudness, duration, settings, taken, asr }) {
+  const out = { segments: [], considered: 0, rejectedBy: {}, why: [], transcript: null };
+  const rej = (k) => { out.rejectedBy[k] = (out.rejectedBy[k] || 0) + 1; };
+  if (!words || words.length < 5 || !units.length) { out.why.push('There is no transcript to build a coherent segment from.'); return out; }
+  const rel = unitReliability(units, words, loudness);
+  const F = units.map((u, k) => unitFacts(u, words, rel[k]));
+  const nWords = F.reduce((a, f) => a + f.n, 0) || 1;
+  const garbledWords = F.reduce((a, f) => a + (f.garbled ? f.n : 0), 0);
+  out.transcript = { garbledShare: round(garbledWords / nWords, 2), garbledUnits: F.filter((f) => f.garbled).length, smallModel: !!(asr && /tiny/i.test(String(asr.model || asr.id || ''))) };
+  const minScore = COHERENT_MIN[settings.intensity] || COHERENT_MIN.balanced;
+  const floor = Math.max(6, 0.5 * settings.minDuration), max = settings.maxDuration;
+  const cap = duration > 0 ? 0.7 * duration : Infinity;                      // never (nearly) the whole video
+  const ideal = clamp(settings.minDuration + 0.35 * (max - settings.minDuration), floor, max);
+  const list = [];
+  for (let i = 0; i < units.length; i++) {
+    const a = F[i];
+    for (let j = i; j < units.length; j++) {
+      const dur = units[j].e - units[i].s;
+      if (dur > max || dur > cap) break;
+      if (j > i && units[j].s - units[j - 1].e > 3.5) break;                // a long silence ends a passage
+      if (dur < floor) continue;
+      out.considered++;
+      const b = F[j], seg = F.slice(i, j + 1);
+      // ---- hard gates: things that make a clip unpostable no matter how rich it is ----
+      if (seg.some((f) => f.meta)) { rej('intro-or-sign-off'); continue; }
+      if (i > 0 && units[i - 1].forced) { rej('starts-mid-sentence'); continue; }
+      if (a.cont || a.backref) { rej('starts-mid-thought'); continue; }
+      if (!units[j].terminal) { rej('ends-mid-sentence'); continue; }
+      if (a.filler || b.filler) { rej('filler-edge'); continue; }
+      if (a.garbled || b.garbled) { rej('garbled-edge'); continue; }
+      const nW = seg.reduce((x, f) => x + f.n, 0), gW = seg.reduce((x, f) => x + (f.garbled ? f.n : 0), 0), fW = seg.reduce((x, f) => x + (f.filler ? f.n : 0), 0);
+      if (gW / nW > 0.3) { rej('garbled'); continue; }
+      if (fW / nW > 0.3) { rej('mostly-filler'); continue; }
+      const speech = units.slice(i, j + 1).reduce((x, u) => x + (u.e - u.s), 0);
+      if (speech / dur < 0.4) { rej('mostly-silence'); continue; }
+      if (taken.some((t) => Math.min(t.e, units[j].e) > Math.max(t.s, units[i].s))) { rej('overlaps-other-clip'); continue; }
+      if (seg.length < 2 && !(b.n >= 12)) { rej('too-short'); continue; }
+      // ---- what the passage is made of (counted, never guessed) ----
+      const sum = (k) => seg.reduce((x, f) => x + f[k], 0), per10 = (x) => x / (nW / 10);
+      const kinds = [];
+      const prog = sum('progress'), arr = sum('arrival'), des = sum('describe'), inf = sum('info');
+      const qa = units[i].question && seg.length >= 2;
+      if (prog >= 2) kinds.push({ k: 'Story progression', v: clamp(per10(prog) / 1.2, 0, 1) });
+      if (arr >= 1 && (prog >= 1 || seg.length >= 3)) kinds.push({ k: 'Arrival or reveal', v: clamp(0.5 + 0.25 * arr, 0, 1) });
+      if (des >= 2) kinds.push({ k: 'Descriptive passage', v: clamp(per10(des) / 1.5, 0, 1) });
+      if (inf >= 2) kinds.push({ k: 'Useful information', v: clamp(per10(inf) / 1.2, 0, 1) });
+      if (qa) kinds.push({ k: 'Question and answer', v: 0.8 });
+      if (!kinds.length) { rej('nothing-in-it'); continue; }
+      kinds.sort((x, y) => y.v - x.v);
+      const richness = clamp(kinds[0].v + 0.25 * (kinds[1] ? kinds[1].v : 0), 0, 1);
+      // one subject carried through: neighbouring sentences share a content word, or the next one picks up with a pronoun
+      let links = 0;
+      for (let k = 1; k < seg.length; k++) { let shared = false; for (const st of seg[k].stems) if (seg[k - 1].stems.has(st)) { shared = true; break; } if (shared || seg[k].backref || seg[k].cont) links++; }
+      const cohesion = seg.length > 1 ? links / (seg.length - 1) : 0.6;
+      if (cohesion < 0.5) { rej('no-common-thread'); continue; }
+      const gapMax = j > i ? Math.max(...units.slice(i + 1, j + 1).map((u, q) => u.s - units[i + q].e)) : 0;
+      const tail = units[j + 1] ? units[j + 1].s - units[j].e : 1.5;
+      const unitQ = seg.reduce((x, f) => x + clamp(f.content.length / Math.max(1, f.n) / 0.5, 0, 1), 0) / seg.length;   // content words per word (ordinary speech is ~50%)
+      const complete = 0.6 + 0.2 * (tail >= 0.5 ? 1 : tail >= 0.25 ? 0.5 : 0) + 0.2 * (gapMax <= 2 ? 1 : 0.4);
+      const fit = clamp(1 - Math.abs(dur - ideal) / Math.max(1, max - floor), 0, 1);
+      const relSum = seg.reduce((x, f, q) => x + rel[i + q].sum, 0), relV = clamp(relSum / nW, 0, 1);
+      const score = round(100 * clamp((0.32 * richness + 0.24 * cohesion + 0.16 * complete + 0.16 * unitQ + 0.12 * fit) * (0.5 + 0.5 * relV), 0, 1), 1);
+      if (score < minScore) { rej('score'); continue; }
+      list.push({ i, j, s: units[i].s, e: units[j].e, dur, score, kinds, richness, cohesion, links, relV, gW, nW, gapMax, nUnits: seg.length, cues: { prog, arr, des, inf } });
+    }
+  }
+  list.sort((x, y) => y.score - x.score || x.s - y.s);
+  const picked = [], limit = Math.min(settings.numClips, 5), pickedToks = [];
+  for (const c of list) {
+    if (picked.length >= limit) break;
+    const toks = tokenSet(units.slice(c.i, c.j + 1).map((u) => u.text).join(' '));
+    if (picked.some((p) => Math.min(p.e, c.e) > Math.max(p.s, c.s) - 1 || jaccard(toks, pickedToks[picked.indexOf(p)]) > 0.5)) continue;
+    picked.push(c); pickedToks.push(toks);
+  }
+  out.segments = picked.map((c, k) => {
+    const b = refineBounds({ i: c.i, j: c.j }, units, words, duration, settings.maxDuration);
+    const text = units.slice(c.i, c.j + 1).map((u) => u.text).join(' ');
+    const first = units[c.i], last = units[c.j];
+    const cw = (arr) => [...new Set(arr)].slice(0, 4);
+    const seen = (set) => cw(words.slice(first.i0, last.i1 + 1).map((w) => cleanTok(w.w)).filter((t) => set.has(t)));
+    const q = (arr) => ' (' + arr.map((x) => '“' + x + '”').join(', ') + ')';
+    const reasons = [], caveats = [];
+    const kind = (name) => c.kinds.find((x) => x.k === name);
+    if (kind('Story progression')) reasons.push('Events move forward in sequence' + q(seen(new Set([...PROGRESS, ...STORY]))));
+    if (kind('Arrival or reveal')) reasons.push('Someone or something arrives, appears or is revealed' + q(seen(ARRIVAL)));
+    if (kind('Descriptive passage')) reasons.push('Describes the scene or how things look and sound' + q(seen(new Set([...DESCRIBE, ...words.slice(first.i0, last.i1 + 1).map((w) => cleanTok(w.w)).filter((t) => t.length > 4 && t.endsWith('ly') && !LY_NOT_ADVERB.has(t))]))));
+    if (kind('Useful information')) reasons.push('Explanations, steps or figures' + q(seen(INFO)));
+    if (kind('Question and answer')) reasons.push('Opens with a question and answers it');
+    reasons.push(c.nUnits + ' complete sentence' + (c.nUnits === 1 ? '' : 's') + (c.nUnits > 1 ? ', ' + c.links + ' of ' + (c.nUnits - 1) + ' links stay on the same subject' : '') + '; starts on a fresh sentence and ends on a full stop');
+    const introUnit = units.find((u, q2) => F[q2].meta && u.e <= first.s);
+    if (introUnit) reasons.push('Starts after the intro talk (“' + introUnit.text.slice(0, 30) + '…”) and stops before any sign-off');
+    const rawDur = round(b.end - b.start, 2);
+    if (rawDur < settings.minDuration - 0.05) caveats.push('Shorter than your minimum length (' + round(rawDur, 1) + ' s, minimum ' + settings.minDuration + ' s): the only whole-sentence passages here are short.');
+    let low = false;
+    const gUnits = F.slice(c.i, c.j + 1).map((f, q2) => (f.garbled ? units[c.i + q2].text : null)).filter(Boolean);
+    if (gUnits.length) { low = true; caveats.push('One sentence inside looks garbled by the recognizer (“' + gUnits[0].slice(0, 60) + (gUnits[0].length > 60 ? '…' : '') + '”), so the words may not be what was said.'); }
+    if (c.relV < 0.9) { low = true; if (!gUnits.length) caveats.push('Transcript may be unreliable here (several weak signals).'); }
+    if (out.transcript.smallModel) { low = true; caveats.push('The smaller, faster speech model was used, which makes more mistakes; check the words before posting.'); }
+    if (c.gapMax >= 2) caveats.push('Contains a pause of ' + round(c.gapMax, 1) + ' s.');
+    const strongKinds = c.kinds.filter((x) => x.v >= 0.5).length;
+    const level = !low && c.relV >= 0.9 && strongKinds >= 2 && c.cohesion >= 0.75 && c.score >= 55 && rawDur >= settings.minDuration - 0.05 ? 'medium' : 'low';
+    const why = [];
+    if (level === 'low') {
+      if (low) why.push('the transcript has signs of recognition problems');
+      if (strongKinds < 2) why.push('only one clear kind of content');
+      if (c.cohesion < 0.75) why.push('the sentences are only loosely linked');
+      if (c.score < 55) why.push('a modest overall score');
+      if (rawDur < settings.minDuration - 0.05) why.push('shorter than your minimum');
+    } else why.push('clean sentences, a steady thread and no transcript warnings');
+    caveats.push('A coherent segment, not a highlight: nothing here is unusually emotional, surprising or emphatic, and delivery and picture were not used as evidence.');
+    return {
+      id: 'g' + (k + 1), rank: k + 1, tier: 'coherent', start: b.start, end: b.end, duration: rawDur, score: c.score, evidence: 0,
+      confidence: level, confidenceWhy: why, categories: c.kinds.map((x) => x.k).slice(0, 4), reasons: reasons.slice(0, 6), caveats,
+      title: titleFrom(first.text), transcript: text, hook: first.text,
+      signals: { richness: round(c.richness, 2), cohesion: round(c.cohesion, 2), reliability: round(c.relV, 2) }, seed: { i: c.i, j: c.j }
+    };
+  });
+  if (!out.segments.length) {
+    const rb = out.rejectedBy, W = [];
+    if (out.transcript.garbledShare >= 0.3) W.push('The transcript looks too garbled to trust (' + Math.round(out.transcript.garbledShare * 100) + '% of the words sit in sentences with broken fragments or implausible wording), so no passage was offered as coherent.');
+    if (!out.considered) W.push('No stretch of whole sentences fits between ' + round(floor, 1) + ' s and ' + round(Math.min(max, cap), 1) + ' s here (pauses of more than 3.5 s, or a very short video, end a passage).');
+    else {
+      const top = Object.entries(rb).sort((x, y) => y[1] - x[1]).slice(0, 3).map(([k]) => k);
+      const T = { 'intro-or-sign-off': 'they contain intro or sign-off talk', 'starts-mid-thought': 'they start on a connecting word or a pronoun that points back at something unseen', 'starts-mid-sentence': 'they start mid-sentence', 'ends-mid-sentence': 'they end mid-sentence', 'filler-edge': 'they open or close on filler', 'garbled-edge': 'they open or close on garbled speech', 'garbled': 'they are largely garbled', 'mostly-filler': 'they are mostly filler', 'mostly-silence': 'they are mostly silence', 'nothing-in-it': 'they contain no story, description, information or answer', 'no-common-thread': 'the sentences do not stay on one subject', 'score': 'they scored too low', 'too-short': 'they are a single short sentence', 'overlaps-other-clip': 'they overlap a clip already listed' };
+      W.push('Every candidate passage was rejected: ' + top.map((k) => T[k] || k).join('; ') + '.');
+    }
+    out.why = W;
+  }
+  return out;
+}
+
 /*
-  analyzeVideo → { mode, clips, weak, pool, stats }
+  analyzeVideo → { mode, clips, weak, coherent, pool, stats }
   mode "transcript" (words available) or "audio-visual" (no transcript)
   clips : STRONG highlights (tier "strong"), or — without a transcript — loudness-only picks (tier "loudness-only"). May be empty.
   weak  : weaker candidates (tier "weak"): some evidence, a strong gate missed. Never used to pad the list.
+  coherent : "best coherent segments" (tier "coherent"): only when there is a transcript and NO strong clip. Complete, self-contained passages
+             (no intro / sign-off / mid-thought start / filler), each with a low or medium confidence and its reasons. Not highlights.
   stats.why : plain-language reasons, from measured numbers, when no strong clip was found.
 */
-export function analyzeVideo({ words, loudness, scenes, visual, duration, settings }) {
+export function analyzeVideo({ words, loudness, scenes, visual, duration, settings, asr }) {
   if (!Array.isArray(scenes)) scenes = visual && visual.ran && Array.isArray(visual.cuts) ? visual.cuts : [];
   const hasText = Array.isArray(words) && words.length >= 5;
   const units = hasText ? buildUnits(words) : buildAudioUnits(loudness, duration);
   const mode = hasText ? 'transcript' : 'audio-visual';
-  if (!units.length) return { mode, clips: [], weak: [], pool: [], stats: { units: 0, candidates: 0, note: 'No speech or sound activity was found in this video.', why: ['No speech or sound activity was found in this video.'] } };
+  if (!units.length) return { mode, clips: [], weak: [], coherent: [], pool: [], stats: { units: 0, candidates: 0, note: 'No speech or sound activity was found in this video.', why: ['No speech or sound activity was found in this video.'] } };
   const cands = scoreCandidates({ units, words: hasText ? words : [], loudness, scenes, visual, duration, settings });
   const { clips, pool, weak } = selectClips(cands, { units, words: hasText ? words : [], duration, settings });
   const stats = { units: units.length, candidates: cands.length, words: hasText ? words.length : 0, scenes: (scenes || []).length, scenesUsed: Array.isArray(scenes) && scenes.length > 0, shiftsUsed: !!(visual && visual.ran && (visual.shifts || []).length), windows: loudness.rmsDb.length };
@@ -583,7 +748,18 @@ export function analyzeVideo({ words, loudness, scenes, visual, duration, settin
     stats.evidence = { baselineDb: d.baseline.base === null ? null : round(d.baseline.base, 1), spreadDb: round(d.baseline.spread, 1), bestLiftDb: bestLift === null ? null : round(bestLift, 1), bestEvidence: round(bestEv, 2), cues: d.cues, introOutroUnits: d.metaUnits, rejectedBy: tally, visual: Object.assign({}, d.visual, { bestVisualEvidence: round(bestVis, 2) }) };
     if (!clips.length) stats.why = whyNone(stats.evidence, hasText, tally, cands.length, stats.scenesUsed, stats.shiftsUsed);
   }
-  return { mode, clips, weak, pool, stats };
+  // fallback tier: only when there is a transcript and no strong highlight. Kept apart from clips/weak, never mixed into them.
+  let coherent = [];
+  if (hasText) {
+    if (clips.length) stats.coherent = { skipped: 'strong highlights were found' };
+    else {
+      const cs = coherentSegments({ units, words, loudness, duration, settings, asr, taken: [] });
+      coherent = cs.segments;
+      stats.coherent = { considered: cs.considered, rejectedBy: cs.rejectedBy, transcript: cs.transcript, found: coherent.length };
+      if (!coherent.length) stats.coherentWhy = cs.why;
+    }
+  }
+  return { mode, clips, weak, coherent, pool, stats };
 }
 
 function visualWhy(ev) {

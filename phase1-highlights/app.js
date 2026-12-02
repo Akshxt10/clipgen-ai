@@ -305,15 +305,17 @@ async function stepAnalyze() {
   // Scene cuts are passed only if scene detection really ran. The settings are used exactly as chosen: nothing is relaxed to reach the requested count.
   const cuts = run.scene && run.scene.ran ? run.scene.cuts : [];
   const visual = run.scene && run.scene.ran ? run.scene : null;     // picture activity is used only if the picture was really read
-  const res = analyzeVideo({ words: run.words, loudness: run.loud, scenes: cuts, visual, duration: run.dur, settings });
+  const res = analyzeVideo({ words: run.words, loudness: run.loud, scenes: cuts, visual, duration: run.dur, settings, asr: run.rec.model ? { model: run.rec.model.id } : null });
   const want = o.numClips;
   run.analysis = res;
   run.clips = res.clips;                                  // strong highlights (or, with no transcript, loudness-only guesses)
-  run.weak = res.weak || [];                              // weaker candidates, kept apart and labelled
-  run.all = res.clips.concat(run.weak);
+  run.coherent = res.coherent || [];                      // best coherent segments (fallback when nothing is strong), kept apart and labelled
+  // a weaker candidate lying on top of a coherent segment is the same passage with fewer checks passed: only the vetted segment is listed
+  run.weak = (res.weak || []).filter((w) => !run.coherent.some((g) => Math.min(g.end, w.end) > Math.max(g.start, w.start)));
+  run.all = res.clips.concat(run.weak, run.coherent);
   run.shortfall = res.clips.length < want ? { found: res.clips.length, weak: run.weak.length, asked: want } : null;
-  run.rec.analysis = { weakClips: run.weak.length, asked: want, mode: res.mode, clips: res.clips.length, tier: res.clips[0] ? res.clips[0].tier : null, stats: res.stats, settings: run.settings, scenesPassed: cuts.length, pictureActivityUsed: !!(res.stats.evidence && res.stats.evidence.visual && res.stats.evidence.visual.used) };
-  if (!res.clips.length) return { status: 'warn', note: '! no strong highlights found' + (run.weak.length ? ' (' + run.weak.length + ' weaker candidate(s) listed separately)' : '') + '\n' + ((res.stats.why && res.stats.why[0]) || res.stats.note || '') };
+  run.rec.analysis = { weakClips: run.weak.length, coherentSegments: run.coherent.length, asked: want, mode: res.mode, clips: res.clips.length, tier: res.clips[0] ? res.clips[0].tier : null, stats: res.stats, settings: run.settings, scenesPassed: cuts.length, pictureActivityUsed: !!(res.stats.evidence && res.stats.evidence.visual && res.stats.evidence.visual.used) };
+  if (!res.clips.length) return { status: 'warn', note: '! no strong highlights found' + (run.weak.length ? ' (' + run.weak.length + ' weaker candidate(s) listed separately)' : '') + (run.coherent.length ? '\n' + run.coherent.length + ' best coherent segment(s) listed separately (not highlights)' : res.stats.coherentWhy && res.stats.coherentWhy.length ? '\nno coherent segment either: ' + res.stats.coherentWhy[0] : '') + '\n' + ((res.stats.why && res.stats.why[0]) || res.stats.note || '') };
   const loudOnly = res.mode !== 'transcript';
   const notes = [res.clips.length + (loudOnly ? ' loudness-only guess(es)' : ' strong clip(s)') + (run.weak.length ? ' + ' + run.weak.length + ' weaker' : '') + ' · mode: ' + (loudOnly ? 'loudness only (no usable transcript)' : 'speech + loudness' + (cuts.length ? ' + scene cuts' : '') + (res.stats.evidence && res.stats.evidence.visual && res.stats.evidence.visual.used ? ' + picture activity' : ''))];
   if (run.shortfall) notes.push('only ' + res.clips.length + ' of ' + want + ' met the quality bar; the list was not padded');
@@ -351,17 +353,18 @@ function renderClips() {
   const heads = {
     strong: '<h3>Strong highlights</h3><p class="note">Each has real evidence (wording, delivery or scene changes), starts and ends on a full sentence and a pause, and is a focused moment.' + (run.shortfall ? ' <b>You asked for ' + run.shortfall.asked + '; only ' + run.shortfall.found + ' met this bar.</b> The list was not padded with weaker clips.' : '') + '</p>',
     'loudness-only': '<h3>Loudness-only guesses</h3><p class="note">There is no usable transcript, so these are only the parts with sound activity. Nothing is known about what is said or shown. They are guesses, not highlights.</p>',
+    coherent: '<h3>Best coherent segments</h3><p class="note"><b>These are not highlights.</b> Nothing in this video is unusually emotional, surprising or emphatic, so no strong highlight was found. These are the passages that are most complete and self-contained, chosen from the transcript only (whole sentences, one thread, something actually told or described, no intro or sign-off). Loudness and picture were not used as evidence. Each shows its confidence and why it was picked. Check the words and preview before posting.</p>',
     weak: '<h3>Weaker candidates (not recommended)</h3><p class="note">Some evidence, but each failed a quality check (see its ⚠ notes). They are listed only so you can judge for yourself, and are not ticked for export.</p>'
   };
   let lastTier = null;
   $('#clips').innerHTML = run.all.map((c, k) => {
     const head = c.tier !== lastTier ? heads[c.tier] || '' : ''; lastTier = c.tier;
-    const weak = c.tier === 'weak';
+    const weak = c.tier === 'weak', coh = c.tier === 'coherent';
     return head +
-    '<div class="clip' + (weak ? ' weakclip' : '') + '" style="border-left:4px solid ' + (weak ? '#7a809a' : cols[k % cols.length]) + '">' +
+    '<div class="clip' + (weak ? ' weakclip' : '') + (coh ? ' cohclip' : '') + '" style="border-left:4px solid ' + (weak ? '#7a809a' : cols[k % cols.length]) + '">' +
       '<label class="pick"><input type="checkbox" id="pick_' + k + '" data-pick="' + k + '"' + (weak ? '' : ' checked') + '> Export this clip</label>' +
-      '<div class="top"><span class="ti">#' + c.rank + (weak ? ' (weaker) ' : loudOnly ? ' (guess) ' : ' ') + '· ' + esc(c.title) + '</span><span class="sc">' + Math.round(c.score) + '</span></div>' +
-      '<div class="note" style="margin:0">' + clock(c.start + run.opts.start) + ' – ' + clock(c.end + run.opts.start) + ' in your video (' + (c.start + run.opts.start).toFixed(1) + '–' + (c.end + run.opts.start).toFixed(1) + ' s) · ' + c.duration.toFixed(1) + ' s · score is a heuristic, not a judgement</div>' +
+      '<div class="top"><span class="ti">#' + c.rank + (weak ? ' (weaker) ' : coh ? ' (segment) ' : loudOnly ? ' (guess) ' : ' ') + '· ' + esc(c.title) + '</span><span class="sc">' + (coh ? (c.confidence === 'medium' ? 'Medium' : 'Low') + ' confidence' : Math.round(c.score)) + '</span></div>' +
+      '<div class="note" style="margin:0">' + clock(c.start + run.opts.start) + ' – ' + clock(c.end + run.opts.start) + ' in your video (' + (c.start + run.opts.start).toFixed(1) + '–' + (c.end + run.opts.start).toFixed(1) + ' s) · ' + c.duration.toFixed(1) + ' s · ' + (coh ? 'confidence is a rough guide, not a judgement' + (c.confidenceWhy && c.confidenceWhy.length ? ' (' + esc(c.confidenceWhy.join('; ')) + ')' : '') : 'score is a heuristic, not a judgement') + '</div>' +
       '<div>' + c.categories.map((t) => '<span class="tag">' + esc(t) + '</span>').join('') + '</div>' +
       '<ul>' + c.reasons.map((r) => '<li>' + esc(r) + '</li>').join('') + '</ul>' +
       (c.caveats && c.caveats.length ? '<ul class="warnl">' + c.caveats.map((r) => '<li>⚠ ' + esc(r) + '</li>').join('') + '</ul>' : '') +
@@ -389,8 +392,12 @@ function sceneLine() { return run.scene ? 'Scene detection ' + run.scene.text + 
 function verdictFor(ok, err) {
   if (!ok) return { kind: 'bad', title: 'NOT FINISHED', body: err || 'The run did not finish.' };
   const why = (run.analysis.stats.why || []).slice();
+  if (!run.clips.length && run.coherent && run.coherent.length) {
+    const n = run.coherent.length, low = run.coherent.filter((c) => c.confidence !== 'medium').length;
+    return { kind: 'warn', title: 'No strong highlights — ' + n + ' best coherent segment' + (n === 1 ? '' : 's') + ' found', body: 'No passage here is unusually emotional, surprising or emphatic, so nothing is called a highlight. The segment' + (n === 1 ? ' below is' : 's below are') + ' the most complete, self-contained passage' + (n === 1 ? '' : 's') + ' from the transcript (confidence: ' + (low === n ? 'low' : low ? 'mixed' : 'medium') + ').\n' + why.join('\n') + '\n' + sceneLine() + '\nThese are not guaranteed to do well. Preview each one and check the words.' };
+  }
   if (!run.clips.length) {
-    return { kind: 'bad', title: 'No strong highlights found', body: why.join('\n') + '\n' + sceneLine() + (run.weak.length ? '\n' + run.weak.length + ' weaker candidate(s) are listed below. They failed a quality check, so treat them as maybes, not highlights.' : '\nNothing is listed because forcing weak clips would not help you. Try a longer part of the video, or a video with more varied speech.') };
+    return { kind: 'bad', title: 'No strong highlights found', body: why.join('\n') + '\n' + sceneLine() + (run.weak.length ? '\n' + run.weak.length + ' weaker candidate(s) are listed below. They failed a quality check, so treat them as maybes, not highlights.' : '\nNothing is listed because forcing weak clips would not help you. Try a longer part of the video, or a video with more varied speech.') + ((run.analysis.stats.coherentWhy || []).length ? '\nNo coherent segment either: ' + run.analysis.stats.coherentWhy.join(' ') : '') };
   }
   const issues = [];
   if (!run.check.ok) issues.push('Some automatic checks failed: ' + run.check.problems.slice(0, 3).join('; '));
@@ -442,8 +449,9 @@ function buildReport(ok, errMsg) {
   if (r.analysis && r.analysis.stats.evidence) L.push('EVIDENCE: ' + JSON.stringify(r.analysis.stats.evidence));
   if (run.analysis && run.analysis.stats.why && run.analysis.stats.why.length) L.push('WHY NO STRONG HIGHLIGHT: ' + run.analysis.stats.why.join(' | '));
   L.push('SCENE DETECTION: ' + (run.scene ? run.scene.text : 'did not run (the run stopped before this step)') + (run.scene && run.scene.ran ? ' · step ' + run.scene.stepSec + ' s · ' + run.scene.ms + ' ms · cuts at ' + (run.scene.cuts.length ? run.scene.cuts.slice(0, 40).join(', ') + ' s' : 'none') + ' · gradual changes at ' + (run.scene.shifts.length ? run.scene.shifts.slice(0, 40).join(', ') + ' s' : 'none') : '') + '; it measures pixel change only (cuts, gradual changes, how much of the picture changes over time); it does not recognise or understand what is shown. Per-word recognizer confidence: not provided by this recognizer (none is invented).');
+  if (run.analysis && run.analysis.stats.coherent) L.push('COHERENT SEGMENTS (fallback, not highlights): ' + JSON.stringify(run.analysis.stats.coherent) + (run.analysis.stats.coherentWhy ? ' WHY NONE: ' + run.analysis.stats.coherentWhy.join(' | ') : ''));
   if (run.shortfall) L.push('SHORTFALL: asked ' + run.shortfall.asked + ', ' + run.shortfall.found + ' met the quality bar, ' + run.shortfall.weak + ' weaker candidate(s) listed separately; the list was not padded');
-  if (run.all) for (const c of run.all) L.push((c.tier === 'weak' ? 'WEAKER CLIP #' : c.tier === 'loudness-only' ? 'LOUDNESS-ONLY GUESS #' : 'STRONG CLIP #') + c.rank + ' ' + c.start.toFixed(1) + '–' + c.end.toFixed(1) + ' s (video ' + clock(c.start + run.opts.start) + '–' + clock(c.end + run.opts.start) + ') score ' + c.score + ' [' + c.categories.join(', ') + '] FULL TEXT: “' + (c.transcript || '') + '” reasons: ' + c.reasons.join(' | ') + (c.caveats && c.caveats.length ? ' CAVEATS: ' + c.caveats.join(' | ') : '') + ' reliability=' + (c.signals.reliability !== undefined ? c.signals.reliability : 'n/a'));
+  if (run.all) for (const c of run.all) L.push((c.tier === 'weak' ? 'WEAKER CLIP #' : c.tier === 'coherent' ? 'COHERENT SEGMENT (' + c.confidence + ' confidence) #' : c.tier === 'loudness-only' ? 'LOUDNESS-ONLY GUESS #' : 'STRONG CLIP #') + c.rank + ' ' + c.start.toFixed(1) + '–' + c.end.toFixed(1) + ' s (video ' + clock(c.start + run.opts.start) + '–' + clock(c.end + run.opts.start) + ') score ' + c.score + (c.confidenceWhy && c.confidenceWhy.length ? ' confidence-because: ' + c.confidenceWhy.join('; ') : '') + ' [' + c.categories.join(', ') + '] FULL TEXT: “' + (c.transcript || '') + '” reasons: ' + c.reasons.join(' | ') + (c.caveats && c.caveats.length ? ' CAVEATS: ' + c.caveats.join(' | ') : '') + ' reliability=' + (c.signals.reliability !== undefined ? c.signals.reliability : 'n/a'));
   if (run.exp) {
     const rows = run.all.map((c) => [c, run.exp.items[c.id]]).filter(([, it]) => it.state !== 'idle');
     if (rows.length) {

@@ -44,3 +44,18 @@ export const META_OUTRO = [
 // Short forms whose full stop does not end a sentence ("Mr. Lam", "Dr. Smith", "e.g.")
 export const ABBREVIATIONS = /^(mr|mrs|ms|dr|prof|sr|jr|st|vs|mt|capt|gen|lt|sgt|col|gov|sen|rep|e\.g|i\.e)\.$/i;
 export const INITIAL = /^[A-HJ-Z]\.$/;                // "J. Smith" (but not "I.", which can end a sentence)
+
+/* ---- cues for the "best coherent segments" fallback (what makes a passage worth posting when nothing is a dramatic highlight) ----
+   Plain English word lists: a cue, not understanding. */
+// movement through a sequence of events
+export const PROGRESS = set(`then next after afterwards before finally eventually suddenly soon later until meanwhile first second third begins began starts started continues continued stops stopped pauses paused walks walked runs ran goes went moves moved climbs climbed follows followed leaves left`);
+// someone or something arrives, appears, finds, meets or is revealed
+export const ARRIVAL = set(`comes came arrives arrived appears appeared enters entered reaches reached finds found discovers discovered meets met opens opened returns returned emerges emerged approaches approached notices noticed realizes realized reveals revealed speaks spoke turns turned sees saw hears heard`);
+export const ARRIVAL_PHRASES = [/\bturns out\b/i, /\bit was (a|an|the|my|his|her)\b/i, /\bout of (the )?(nowhere|shadows|dark)\b/i, /\bfor the first time\b/i, /\bthere (he|she|it|they) (was|were|is|are)\b/i];
+// scene-setting and sensory wording
+export const DESCRIBE = set(`sound sounds voice voices light dark shadow shadows smell scent cold warm quiet silence silent soft loud slow slowly gently quietly softly carefully tentatively nervously garden grass trees tree wind rain sun moon sky river road street room door window house hall mountain sea sky birds bird song long tall green old tiny enormous wide narrow thick bright dim heavy empty full broken`);
+export const LY_NOT_ADVERB = set(`only early family really actually only july italy reply apply supply lovely friendly lonely silly belly holy rely ugly`);
+// words that carry no content on their own
+export const FILLER_WORDS = set(`um uh uhh umm hmm er ah well like okay ok yeah right so anyway basically literally honestly`);
+// a sentence opening with one of these points back at something said before it, so a clip starting there begins mid-thought
+export const BACKREF_START = /^(he|she|they|it|him|her|them|this|these|those|his|hers|their|its|that)\b(?!'s all)/i;
