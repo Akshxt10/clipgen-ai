@@ -294,7 +294,7 @@ async function stepScenes() {
   } finally { try { URL.revokeObjectURL(url); } catch (_) { /* ignore */ } }
   if (run.cancelled) throw new Error('Cancelled');
   const sc = run.scene;
-  run.rec.scene = { status: sc.status, ran: sc.ran, samples: sc.samples, planned: sc.planned, stepSec: sc.stepSec, coveredSec: sc.coveredSec, cuts: sc.cuts, ms: sc.ms, reason: sc.reason };
+  run.rec.scene = { status: sc.status, ran: sc.ran, samples: sc.samples, planned: sc.planned, stepSec: sc.stepSec, coveredSec: sc.coveredSec, cuts: sc.cuts, shifts: sc.shifts, activityStats: sc.activityStats, ms: sc.ms, reason: sc.reason };
   addLog('[scenes] ' + sc.text);
   return { status: sc.status === 'ok' ? 'ok' : 'warn', note: (sc.status === 'ok' ? '' : '! ') + sc.text };
 }
@@ -304,17 +304,18 @@ async function stepAnalyze() {
   run.settings = settings;
   // Scene cuts are passed only if scene detection really ran. The settings are used exactly as chosen: nothing is relaxed to reach the requested count.
   const cuts = run.scene && run.scene.ran ? run.scene.cuts : [];
-  const res = analyzeVideo({ words: run.words, loudness: run.loud, scenes: cuts, duration: run.dur, settings });
+  const visual = run.scene && run.scene.ran ? run.scene : null;     // picture activity is used only if the picture was really read
+  const res = analyzeVideo({ words: run.words, loudness: run.loud, scenes: cuts, visual, duration: run.dur, settings });
   const want = o.numClips;
   run.analysis = res;
   run.clips = res.clips;                                  // strong highlights (or, with no transcript, loudness-only guesses)
   run.weak = res.weak || [];                              // weaker candidates, kept apart and labelled
   run.all = res.clips.concat(run.weak);
   run.shortfall = res.clips.length < want ? { found: res.clips.length, weak: run.weak.length, asked: want } : null;
-  run.rec.analysis = { weakClips: run.weak.length, asked: want, mode: res.mode, clips: res.clips.length, tier: res.clips[0] ? res.clips[0].tier : null, stats: res.stats, settings: run.settings, scenesPassed: cuts.length };
+  run.rec.analysis = { weakClips: run.weak.length, asked: want, mode: res.mode, clips: res.clips.length, tier: res.clips[0] ? res.clips[0].tier : null, stats: res.stats, settings: run.settings, scenesPassed: cuts.length, pictureActivityUsed: !!(res.stats.evidence && res.stats.evidence.visual && res.stats.evidence.visual.used) };
   if (!res.clips.length) return { status: 'warn', note: '! no strong highlights found' + (run.weak.length ? ' (' + run.weak.length + ' weaker candidate(s) listed separately)' : '') + '\n' + ((res.stats.why && res.stats.why[0]) || res.stats.note || '') };
   const loudOnly = res.mode !== 'transcript';
-  const notes = [res.clips.length + (loudOnly ? ' loudness-only guess(es)' : ' strong clip(s)') + (run.weak.length ? ' + ' + run.weak.length + ' weaker' : '') + ' · mode: ' + (loudOnly ? 'loudness only (no usable transcript)' : 'speech + loudness' + (cuts.length ? ' + scene cuts' : ''))];
+  const notes = [res.clips.length + (loudOnly ? ' loudness-only guess(es)' : ' strong clip(s)') + (run.weak.length ? ' + ' + run.weak.length + ' weaker' : '') + ' · mode: ' + (loudOnly ? 'loudness only (no usable transcript)' : 'speech + loudness' + (cuts.length ? ' + scene cuts' : '') + (res.stats.evidence && res.stats.evidence.visual && res.stats.evidence.visual.used ? ' + picture activity' : ''))];
   if (run.shortfall) notes.push('only ' + res.clips.length + ' of ' + want + ' met the quality bar; the list was not padded');
   return { status: loudOnly ? 'warn' : 'ok', note: notes.join('\n') };
 }
@@ -440,7 +441,7 @@ function buildReport(ok, errMsg) {
   if (r.analysis) L.push('ANALYSIS: mode=' + r.analysis.mode + ' strong/loudness-only=' + r.analysis.clips + ' weaker=' + r.analysis.weakClips + ' asked=' + r.analysis.asked + ' scene cuts passed to scoring=' + r.analysis.scenesPassed + ' stats=' + JSON.stringify(r.analysis.stats));
   if (r.analysis && r.analysis.stats.evidence) L.push('EVIDENCE: ' + JSON.stringify(r.analysis.stats.evidence));
   if (run.analysis && run.analysis.stats.why && run.analysis.stats.why.length) L.push('WHY NO STRONG HIGHLIGHT: ' + run.analysis.stats.why.join(' | '));
-  L.push('SCENE DETECTION: ' + (run.scene ? run.scene.text : 'did not run (the run stopped before this step)') + (run.scene && run.scene.ran ? ' · step ' + run.scene.stepSec + ' s · ' + run.scene.ms + ' ms · cuts at ' + (run.scene.cuts.length ? run.scene.cuts.slice(0, 40).join(', ') + ' s' : 'none') : '') + '; it only notices that the picture changed, it does not understand it. Per-word recognizer confidence: not provided by this recognizer (none is invented).');
+  L.push('SCENE DETECTION: ' + (run.scene ? run.scene.text : 'did not run (the run stopped before this step)') + (run.scene && run.scene.ran ? ' · step ' + run.scene.stepSec + ' s · ' + run.scene.ms + ' ms · cuts at ' + (run.scene.cuts.length ? run.scene.cuts.slice(0, 40).join(', ') + ' s' : 'none') + ' · gradual changes at ' + (run.scene.shifts.length ? run.scene.shifts.slice(0, 40).join(', ') + ' s' : 'none') : '') + '; it measures pixel change only (cuts, gradual changes, how much of the picture changes over time); it does not recognise or understand what is shown. Per-word recognizer confidence: not provided by this recognizer (none is invented).');
   if (run.shortfall) L.push('SHORTFALL: asked ' + run.shortfall.asked + ', ' + run.shortfall.found + ' met the quality bar, ' + run.shortfall.weak + ' weaker candidate(s) listed separately; the list was not padded');
   if (run.all) for (const c of run.all) L.push((c.tier === 'weak' ? 'WEAKER CLIP #' : c.tier === 'loudness-only' ? 'LOUDNESS-ONLY GUESS #' : 'STRONG CLIP #') + c.rank + ' ' + c.start.toFixed(1) + '–' + c.end.toFixed(1) + ' s (video ' + clock(c.start + run.opts.start) + '–' + clock(c.end + run.opts.start) + ') score ' + c.score + ' [' + c.categories.join(', ') + '] FULL TEXT: “' + (c.transcript || '') + '” reasons: ' + c.reasons.join(' | ') + (c.caveats && c.caveats.length ? ' CAVEATS: ' + c.caveats.join(' | ') : '') + ' reliability=' + (c.signals.reliability !== undefined ? c.signals.reliability : 'n/a'));
   if (run.exp) {

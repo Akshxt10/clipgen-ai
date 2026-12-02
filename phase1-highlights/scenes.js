@@ -21,6 +21,7 @@ export const SCENE_LIMITS = {
   loadTimeoutMs: 15000,      // opening the video
   probeAfter: 6              // samples measured before deciding whether the step fits the budget
 };
+export const ACT = { pixel: 24, shiftHist: 0.30, shiftWindowSec: 2, shiftMerge: 2, shiftNearCut: 1.5, minPoints: 8, staticMax: 0.01 };   // pixel: a grey change of at least 24/255 counts as "changed"
 export const CUT = { mad: 0.14, hist: 0.30, rel: 2.5, merge: 1.0 };   // thresholds: see detectCuts; tuned on synthetic videos (tests/scenes.page.test.mjs)
 
 const round2 = (x) => Math.round(x * 100) / 100;
@@ -71,6 +72,78 @@ export function detectCuts(samples, opts = {}) {
   return cuts;
 }
 
+/**
+ * VISUAL ACTIVITY over time (not only hard cuts). For every pair of neighbouring samples: the share of the 64×36 pixels whose grey value
+ * changed by at least ACT.pixel (a = 0..1), scaled to a 0.5 s step so a thinned sampling is comparable. This is PIXEL CHANGE ONLY:
+ * it cannot tell a person from a game character, or an action from a camera shake. It is only useful relative to the rest of the same video.
+ * Returns [{ t, a }] with t = the middle between the two samples.
+ */
+export function activitySeries(samples) {
+  const out = [];
+  for (let i = 1; i < samples.length; i++) {
+    const a = samples[i - 1].f, b = samples[i].f, n = Math.min(a.length, b.length), dt = Math.max(0.05, samples[i].t - samples[i - 1].t);
+    let c = 0; for (let k = 0; k < n; k++) if (Math.abs(a[k] - b[k]) >= ACT.pixel) c++;
+    let share = n ? c / n : 0;
+    if (dt > 0.55) share = 1 - Math.pow(1 - Math.min(0.999, share), 0.5 / dt);
+    out.push({ t: round2((samples[i - 1].t + samples[i].t) / 2), a: Math.round(share * 1000) / 1000 });
+  }
+  return out;
+}
+export function activityStats(series) {
+  if (!series.length) return { n: 0, median: 0, p90: 0, max: 0 };
+  const v = series.map((x) => x.a).sort((x, y) => x - y);
+  return { n: v.length, median: v[Math.floor(v.length * 0.5)], p90: v[Math.min(v.length - 1, Math.floor(v.length * 0.9))], max: v[v.length - 1] };
+}
+
+/**
+ * GRADUAL SHIFTS: the look of the picture (its brightness histogram) is clearly different over the next ~2 s than over the previous ~2 s,
+ * without a hard cut — a fade, a dissolve, a change of place. A pan or constant movement over similar material does not change the histogram,
+ * so it does not count. Shifts within ACT.shiftNearCut s of a hard cut are not repeated here.
+ */
+export function detectShifts(samples, cuts = [], opts = {}) {
+  const T = Object.assign({}, ACT, opts), hist = (f) => { const h = new Float64Array(16); for (let i = 0; i < f.length; i++) h[f[i] >> 4]++; for (let k = 0; k < 16; k++) h[k] /= f.length || 1; return h; };
+  const H = samples.map((x) => hist(x.f));
+  const avg = (a, b) => { const o = new Float64Array(16); for (let i = a; i < b; i++) for (let k = 0; k < 16; k++) o[k] += H[i][k]; for (let k = 0; k < 16; k++) o[k] /= Math.max(1, b - a); return o; };
+  const dist = [];
+  for (let i = 1; i < samples.length; i++) {
+    const t = samples[i].t;
+    let a = i - 1; while (a > 0 && t - samples[a - 1].t <= T.shiftWindowSec) a--;
+    let b = i; while (b < samples.length - 1 && samples[b + 1].t - samples[i].t < T.shiftWindowSec) b++;
+    if (i - a < 2 || b - i < 1) { dist.push({ t: (samples[i - 1].t + t) / 2, d: 0 }); continue; }
+    const x = avg(a, i), y = avg(i, b + 1); let d = 0; for (let k = 0; k < 16; k++) d += Math.abs(x[k] - y[k]);
+    dist.push({ t: (samples[i - 1].t + t) / 2, d: d / 2 });
+  }
+  const out = [];
+  for (let i = 0; i < dist.length; i++) {
+    if (dist[i].d < T.shiftHist) continue;
+    let peak = true; for (let k = Math.max(0, i - 4); k <= Math.min(dist.length - 1, i + 4); k++) if (dist[k].d > dist[i].d) peak = false;
+    if (!peak) continue;
+    if (cuts.some((c) => Math.abs(c - dist[i].t) < T.shiftNearCut)) continue;
+    if (out.length && dist[i].t - out[out.length - 1] < T.shiftMerge) continue;
+    out.push(round2(dist[i].t));
+  }
+  return out;
+}
+
+/**
+ * A single picture that differs completely from BOTH neighbours while those two look alike is a decoder glitch (a frame that was not painted yet,
+ * a black or half-decoded frame), not a scene. Such samples are removed before cuts and activity are measured, and counted so the report can say so.
+ * A real cut keeps the new look afterwards, so it is never removed.
+ */
+export function dropGlitches(samples) {
+  const share = (a, b) => { const n = Math.min(a.length, b.length); let c = 0; for (let k = 0; k < n; k++) if (Math.abs(a[k] - b[k]) >= ACT.pixel) c++; return n ? c / n : 0; };
+  const keep = [], dropped = [];
+  for (let i = 0; i < samples.length; i++) {
+    const prev = keep.length ? keep[keep.length - 1] : null, next = samples[i + 1];
+    if (prev && next) {
+      const dp = share(prev.f, samples[i].f), dn = share(samples[i].f, next.f);
+      if (dp >= 0.4 && dn >= 0.4 && share(prev.f, next.f) <= 0.5 * Math.min(dp, dn)) { dropped.push(samples[i].t); continue; }
+    }
+    keep.push(samples[i]);
+  }
+  return { samples: keep, dropped };
+}
+
 /** All frames identical to nothing but black = the browser did not really give us the picture. */
 export function framesLookBlank(samples) { return samples.length > 0 && samples.every((s) => { for (let i = 0; i < s.f.length; i++) if (s.f[i] > 2) return false; return true; }); }
 
@@ -83,10 +156,14 @@ export function framesLookBlank(samples) { return samples.length > 0 && samples.
  *   'skipped'     not run (the user turned it off)
  */
 export function summarize(status, o = {}) {
-  const r = { status, ran: status === 'ok' || status === 'partial', cuts: o.cuts || [], samples: o.samples || 0, planned: o.planned || 0, stepSec: o.stepSec || null, coveredSec: o.coveredSec || 0, durationSec: o.durationSec || 0, ms: Math.round(o.ms || 0), reason: o.reason || '' };
-  if (!r.ran) r.cuts = [];
-  r.text = status === 'ok' ? 'ran: ' + r.samples + ' pictures every ' + r.stepSec + ' s over ' + round2(r.coveredSec) + ' s → ' + r.cuts.length + ' scene cut(s)'
-    : status === 'partial' ? 'ran partly: ' + r.samples + ' of ' + r.planned + ' pictures (' + round2(r.coveredSec) + ' of ' + round2(r.durationSec) + ' s) → ' + r.cuts.length + ' scene cut(s) in that part; ' + r.reason
+  const r = { status, ran: status === 'ok' || status === 'partial', cuts: o.cuts || [], shifts: o.shifts || [], activity: o.activity || [], samples: o.samples || 0, planned: o.planned || 0, stepSec: o.stepSec || null, coveredSec: o.coveredSec || 0, durationSec: o.durationSec || 0, ms: Math.round(o.ms || 0), reason: o.reason || '', glitches: o.glitches || 0 };
+  if (!r.ran) { r.cuts = []; r.shifts = []; r.activity = []; }
+  r.activityStats = activityStats(r.activity);
+  const as = r.activityStats, pct = (x) => (Math.round(x * 1000) / 10) + '%';
+  const gl = r.glitches ? ' (' + r.glitches + ' unreadable frame(s) ignored)' : '';
+  const extra = r.ran ? gl + ', ' + r.shifts.length + ' gradual change(s); picture activity (pixels that changed, per 0.5 s): median ' + pct(as.median) + ', busiest 10% above ' + pct(as.p90) + ', max ' + pct(as.max) + ' — pixel change only, nothing in the image is recognised' : '';
+  r.text = status === 'ok' ? 'ran: ' + r.samples + ' pictures every ' + r.stepSec + ' s over ' + round2(r.coveredSec) + ' s → ' + r.cuts.length + ' scene cut(s)' + extra
+    : status === 'partial' ? 'ran partly: ' + r.samples + ' of ' + r.planned + ' pictures (' + round2(r.coveredSec) + ' of ' + round2(r.durationSec) + ' s) → ' + r.cuts.length + ' scene cut(s) in that part' + extra + '; ' + r.reason
     : status === 'skipped' ? 'not run: ' + (r.reason || 'turned off')
     : status === 'unavailable' ? 'not run: this browser could not read the picture (' + r.reason + '); no scene information was used'
     : 'failed: ' + r.reason + '; no scene information was used';
@@ -136,15 +213,27 @@ export async function sampleVideo(o, env = browserEnv()) {
     const info = { samples: samples.length, planned, stepSec: round2(step), durationSec: dur, ms: env.now() - t0, coveredSec: samples.length ? samples[samples.length - 1].t : 0 };
     if (samples.length < 2) return summarize('unavailable', Object.assign(info, { reason: stopReason || 'fewer than two pictures could be read' }));
     if (framesLookBlank(samples)) return summarize('unavailable', Object.assign(info, { reason: 'every picture came out black, so the browser did not give real frames' }));
-    const cuts = detectCuts(samples);
-    if (stopReason) return summarize('partial', Object.assign(info, { cuts, reason: stopReason }));
+    const clean = dropGlitches(samples), good = clean.samples;
+    const cuts = detectCuts(good), shifts = detectShifts(good, cuts), activity = activitySeries(good);
+    info.glitches = clean.dropped.length;
+    if (stopReason) return summarize('partial', Object.assign(info, { cuts, shifts, activity, reason: stopReason }));
     info.coveredSec = Math.min(dur, info.coveredSec + step);
-    return summarize('ok', Object.assign(info, { cuts }));
+    return summarize('ok', Object.assign(info, { cuts, shifts, activity }));
   } catch (e) {
     return summarize('failed', { reason: e && e.message ? e.message : String(e), durationSec: dur, ms: env.now() - t0 });
   } finally {
     try { if (video) { video.removeAttribute('src'); video.load(); video.remove && video.remove(); } } catch (_) { /* ignore */ }
   }
+}
+
+// 'seeked' can fire before the new picture is painted; wait until the video has a frame and the browser has had a chance to paint it
+function frameReady(v) {
+  return new Promise((resolve) => {
+    let fin = false; const end = () => { if (!fin) { fin = true; resolve(); } };
+    const t0 = Date.now(), poll = () => { if (fin) return; if (v.readyState >= 2 || Date.now() - t0 > 1500) { if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => requestAnimationFrame(end)); else end(); } else setTimeout(poll, 20); };
+    setTimeout(end, 1700);                                  // never wait forever (a hidden tab does not run animation frames)
+    poll();
+  });
 }
 
 export function browserEnv() {
@@ -169,8 +258,9 @@ export function browserEnv() {
     seek(v, t, timeoutMs) {
       return new Promise((resolve, reject) => {
         const to = setTimeout(() => { v.removeEventListener('seeked', done); reject(new Error('seek to ' + round2(t) + ' s timed out')); }, timeoutMs);
-        const done = () => {
+        const done = async () => {
           clearTimeout(to);
+          await frameReady(v);
           // a seek that did not really move the video would give the same picture again and again: that must not look like "no scene cuts"
           if (Math.abs(v.currentTime - t) > 0.75) reject(new Error('the video stayed at ' + round2(v.currentTime) + ' s instead of moving to ' + round2(t) + ' s'));
           else resolve();

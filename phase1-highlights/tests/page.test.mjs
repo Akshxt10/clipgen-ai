@@ -33,6 +33,14 @@ const REAL_TEXT = "Today I am going to start this chapter on the face of it. So 
 const REAL_WORDS = (() => { let t = 0.6; const w = REAL_TEXT.split(/\s+/).map((x) => { const d = 0.3 + 0.03 * x.length; const o = { text: ' ' + x, s: t, e: t + d }; t += d + 0.08 + (/[.!?]$/.test(x) ? 0.7 : 0); return o; }); const k = 44 / w[w.length - 1].e; return w.map((o) => ({ text: o.text, timestamp: [+(o.s * k).toFixed(2), +(o.e * k).toFixed(2)] })); })();
 const reportSrc = join(work, 'report.webm');
 execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=15:d=45', '-f', 'lavfi', '-i', 'aevalsrc=0.001*sin(2*PI*50*t)+0.12*sin(2*PI*300*t)*(' + REAL_WORDS.map((w) => 'between(t\\,' + w.timestamp[0] + '\\,' + w.timestamp[1] + ')').join('+') + '):s=44100:d=45', '-c:v', 'libvpx', '-b:v', '100k', '-deadline', 'realtime', '-cpu-used', '8', '-c:a', 'libopus', '-y', reportSrc]);
+
+// the same real-transcript audio over pictures with KNOWN visual behaviour (320x180): a still picture, and a still picture with a box moving only during 14–28 s
+const REAL_AUDIO = 'aevalsrc=0.001*sin(2*PI*50*t)+0.12*sin(2*PI*300*t)*(' + REAL_WORDS.map((w) => 'between(t\\,' + w.timestamp[0] + '\\,' + w.timestamp[1] + ')').join('+') + '):s=44100:d=45';
+const VP = ['-c:v', 'libvpx', '-b:v', '100k', '-deadline', 'realtime', '-cpu-used', '8', '-c:a', 'libopus', '-y'];
+const reportStatic = join(work, 'report_static.webm');
+execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=0x303060:s=320x180:r=15:d=45', '-f', 'lavfi', '-i', 'color=c=yellow:s=320x180:r=15:d=45', '-f', 'lavfi', '-i', REAL_AUDIO, '-filter_complex', '[1:v]crop=80:80:0:0[box];[0:v][box]overlay=x=100:y=60[v]', '-map', '[v]', '-map', '2:a', ...VP, reportStatic]);
+const reportBurst = join(work, 'report_burst.webm');
+execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=0x303060:s=320x180:r=15:d=45', '-f', 'lavfi', '-i', 'color=c=yellow:s=320x180:r=15:d=45', '-f', 'lavfi', '-i', REAL_AUDIO, '-filter_complex', "[1:v]crop=80:80:0:0[box];[0:v][box]overlay=x='if(between(t\\,14\\,28),mod(t*120\\,240),10)':y=60[v]", '-map', '[v]', '-map', '2:a', ...VP, reportBurst]);
 const noAudio = join(work, 'noaudio.webm');
 execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=15:d=10', '-an', '-c:v', 'libvpx', '-b:v', '100k', '-deadline', 'realtime', '-cpu-used', '8', '-y', noAudio]);
 
@@ -266,6 +274,38 @@ test('the real iPhone transcript (82 words, 45 s narration): no forced clip, mea
   assert.match(rep, /not provided by this recognizer \(none is invented\)/);
   for (const c of r.all) assert.ok(rep.includes('FULL TEXT: “' + c.transcript + '”'));
   assert.match(rep, /TRANSCRIPT: Today I am going to start this chapter/);
+  await ctx.close();
+});
+
+test('real transcript + a STATIC picture: scene step runs, picture reported as unusable, still no strong highlight', async () => {
+  const ctx = await browser.newContext();
+  const { page } = await newPage(ctx, { recognizer: 'report', source: reportStatic });
+  await runIt(page, reportStatic, { lenSec: 45, minLen: 10, maxLen: 30, numClips: 3 });
+  const r = await page.evaluate(() => { const x = window.__highlightsTest.run; return { n: x.clips.length, scene: { ran: x.scene.ran, cuts: x.scene.cuts.length, shifts: x.scene.shifts.length, med: x.scene.activityStats.median, p90: x.scene.activityStats.p90 }, vis: x.analysis.stats.evidence.visual, why: x.analysis.stats.why }; });
+  console.log('STATIC:', JSON.stringify(r.scene), JSON.stringify(r.vis));
+  assert.equal(r.scene.ran, true); assert.equal(r.scene.cuts, 0); assert.ok(r.scene.p90 < 0.01);
+  assert.equal(r.vis.used, false); assert.equal(r.n, 0);
+  assert.ok(r.why.some((x) => /Picture activity was not used: the picture is almost static/.test(x)), r.why.join(' | '));
+  assert.match(await page.inputValue('#report'), /SCENE DETECTION: ran: \d+ pictures.*pixel change only/);
+  await ctx.close();
+});
+
+test('real transcript + a picture that is busy only during 14–28 s: the measurement sees it, and the result is still honest (nothing forced, no intro/sign-off clip)', async () => {
+  const ctx = await browser.newContext();
+  const { page } = await newPage(ctx, { recognizer: 'report', source: reportBurst });
+  await runIt(page, reportBurst, { lenSec: 45, minLen: 8, maxLen: 30, numClips: 3 });
+  const r = await page.evaluate(() => { const x = window.__highlightsTest.run; return { scene: x.scene, all: x.all, vis: x.analysis.stats.evidence.visual, rep: x.rec.analysis }; });
+  const avg = (a) => a.reduce((p, q) => p + q, 0) / Math.max(1, a.length);
+  const inB = r.scene.activity.filter((p) => p.t > 14.7 && p.t < 27.5).map((p) => p.a), outB = r.scene.activity.filter((p) => p.t < 13.5 || p.t > 28.7).map((p) => p.a);
+  console.log('BURST: inside', avg(inB).toFixed(3), 'outside', avg(outB).toFixed(3), 'used', r.vis.used, 'clips', JSON.stringify(r.all.map((c) => [c.tier, c.start, c.end, c.score, c.categories])));
+  assert.ok(avg(inB) > 0.05 && avg(outB) < 0.01, 'real measurement: ' + avg(inB) + ' vs ' + avg(outB));
+  assert.equal(r.vis.used, true);
+  for (const c of r.all) {
+    assert.ok(!/today i am going|thank you|bye|that's all/i.test(c.transcript), 'intro/outro clipped: ' + c.transcript.slice(0, 50));
+    assert.ok(c.duration <= 30.01 && c.duration < 27);
+    if (c.tier === 'strong') assert.ok(c.categories.some((k) => k !== 'Active picture' && k !== 'Visual' && k !== 'Energetic'), 'strong needs speech evidence: ' + c.categories);
+  }
+  assert.match(await page.inputValue('#report'), /pixel change only/);
   await ctx.close();
 });
 

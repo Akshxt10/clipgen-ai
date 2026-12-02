@@ -234,8 +234,39 @@ export function audioBaseline(loudness) {
   return out;
 }
 
+
+/* ---------- picture activity (pixel change only) ----------
+   visual = { ran, status, cuts, shifts, activity: [{ t, a }] } from scenes.js: a = share of tiny-frame pixels that changed between neighbouring samples.
+   It is PIXEL CHANGE ONLY (no recognition of people, objects or action) and is judged only against the rest of the SAME video:
+   constant movement (a pan, a busy game) is level and counts for nothing; a nearly static picture gives no signal at all.
+   It can raise a clip's evidence, but it can never make a clip strong without speech evidence (the content gate) and never by a single spike. */
+function visualModel(visual, cuts) {
+  const none = (reason) => ({ usable: false, pts: [], shifts: [], summary: { used: false, reason } });
+  if (!visual || !visual.ran) return none(visual && visual.status ? 'picture analysis did not run (' + visual.status + ')' : 'picture analysis was not available');
+  const shifts = sortedCopy(visual.shifts || []);
+  const pts = (visual.activity || []).filter((p) => !cuts.some((c) => Math.abs(c - p.t) < 0.6)).sort((a, b) => a.t - b.t);   // hard cuts are counted as cuts, not as activity
+  if (pts.length < 8) return Object.assign(none('too few pictures were read (' + pts.length + ')'), { shifts });
+  const v = pts.map((p) => p.a).sort((a, b) => a - b), med = v[Math.floor(v.length * 0.5)], p90 = v[Math.floor(v.length * 0.9)], max = v[v.length - 1];
+  if (p90 < 0.01) return Object.assign(none('the picture is almost static (the busiest 10% of moments change under 1% of the pixels), so there is no picture activity to compare'), { shifts, summary: { used: false, reason: 'the picture is almost static (the busiest 10% of moments change under 1% of the pixels), so there is no picture activity to compare', median: round(med, 3), p90: round(p90, 3), max: round(max, 3) } });
+  const dev = v.map((x) => Math.abs(x - med)).sort((a, b) => a - b), scale = Math.max(1.4826 * dev[Math.floor(dev.length * 0.5)], 0.01);
+  return { usable: true, med, scale, pts, sortedA: v, shifts, summary: { used: true, median: round(med, 3), p90: round(p90, 3), max: round(max, 3), n: pts.length } };
+}
+function visOf(vm, s, e) {
+  const out = { f: 0, n: 0, z: 0, share: 0, pctl: 0, shifts: vm.shifts.length ? countIn(vm.shifts, s, e) : 0 };
+  if (!vm.usable) return out;
+  let n = 0, sum = 0, hi = 0;
+  for (const p of vm.pts) { if (p.t < s) continue; if (p.t > e) break; n++; sum += p.a; if (p.a > vm.med + 2 * vm.scale) hi++; }
+  out.n = n;
+  if (n < 3) return out;
+  const mean = sum / n; out.z = (mean - vm.med) / vm.scale; out.share = hi / n;
+  let below = 0; for (const x of vm.sortedA) if (x < mean) below++; out.pctl = below / vm.sortedA.length;
+  // sustained and clearly above this video's normal: busier than 60% of it, at least a quarter of its moments above normal, so one spike or flash is ignored
+  if (out.pctl >= 0.6 && out.share >= 0.25) out.f = clamp((out.z - 0.8) / 2.2, 0, 1) * clamp(out.share / 0.5, 0, 1) * (n >= 4 ? 1 : 0.5);
+  return out;
+}
+
 /* ---------- 2–4. candidates + evidence + scoring ---------- */
-export function scoreCandidates({ units, words, loudness, scenes, duration, settings }) {
+export function scoreCandidates({ units, words, loudness, scenes, visual, duration, settings }) {
   const hasText = words && words.length > 0;
   const { windowSec, rmsDb } = loudness;
   const nW = rmsDb.length;
@@ -255,7 +286,8 @@ export function scoreCandidates({ units, words, loudness, scenes, duration, sett
   const cues = units.map((u) => unitCues(u, words || []));
   const uAud = units.map((u) => audioOf(u.s, u.e));
   const sceneSorted = sortedCopy(scenes || []);
-  const sceneRan = sceneSorted.length > 0;               // scene features exist only if cuts were actually detected
+  const vm = visualModel(visual, Array.from(sceneSorted));
+  const sceneRan = sceneSorted.length > 0 || vm.shifts.length > 0;   // scene features exist only if cuts / gradual changes were actually detected
   const unitRel = hasText ? unitReliability(units, words, loudness) : null;
   const metaIn = units.map((u) => !!hasText && META_INTRO.some((re) => re.test(u.text.trim())));
   const metaOut = units.map((u) => !!hasText && u.n <= 9 && META_OUTRO.some((re) => re.test(u.text.trim())));
@@ -285,11 +317,11 @@ export function scoreCandidates({ units, words, loudness, scenes, duration, sett
       if (dur < min) continue;
       const next = units[j + 1];
       const tail = next ? next.s - u.e : 1.5;
-      const cutCount = countIn(sceneSorted, units[i].s, u.e);
+      const cutCount = countIn(sceneSorted, units[i].s, u.e), vis = visOf(vm, units[i].s, u.e);
       raw.push({
         i, j, s: units[i].s, e: u.e, dur, au: audioOf(units[i].s, u.e),
         wps: hasText ? words_n / Math.max(1, dur) : 0,
-        emo, sur, fun, inf, sto, ex, words_n, question, answered, scenesPerMin: cutCount / Math.max(1, dur) * 60,
+        emo, sur, fun, inf, sto, ex, words_n, question, answered, scenesPerMin: (cutCount + 0.5 * vis.shifts) / Math.max(1, dur) * 60, vis,
         complete: (u.terminal ? 0.6 : 0.25) + (tail >= 0.5 ? 0.4 : tail >= 0.25 ? 0.2 : 0), contStart: hasText && CONTINUATION_START.test(units[i].text.trim()),
         cuts: cutCount, sceneRan, gapMax,
         endQ: !hasText ? 1 : u.terminal ? 1 : (u.forced || u.dangling) ? 0 : 0.55,
@@ -299,7 +331,7 @@ export function scoreCandidates({ units, words, loudness, scenes, duration, sett
       });
     }
   }
-  raw.diag = { baseline: bl, hasText, nUnits: units.length, cues: cueTotals(units, cues), metaUnits: metaIn.filter(Boolean).length + metaOut.filter(Boolean).length };
+  raw.diag = { visual: vm.summary, baseline: bl, hasText, nUnits: units.length, cues: cueTotals(units, cues), metaUnits: metaIn.filter(Boolean).length + metaOut.filter(Boolean).length };
   if (!raw.length) return raw;
 
   const hookW = settings.hook === 'off' ? 0 : settings.hook === 'strong' ? 0.42 : 0.34;
@@ -314,7 +346,7 @@ export function scoreCandidates({ units, words, loudness, scenes, duration, sett
       question: r.question ? (r.answered ? 1 : 0.6) : 0,
       emotion: clamp(per10(r.emo) / 1.2, 0, 1), surprise: clamp(per10(r.sur) / 0.8, 0, 1), funny: clamp(per10(r.fun) / 0.6, 0, 1),
       info: clamp(per10(r.inf) / 2.2, 0, 1), story: clamp(per10(r.sto) / 1.6, 0, 1),
-      scene: sceneRan ? clamp(r.scenesPerMin / 8, 0, 1) : 0, complete: clamp(r.complete - (r.contStart ? 0.35 : 0), 0, 1),
+      scene: sceneRan ? clamp(r.scenesPerMin / 8, 0, 1) : 0, visual: r.vis.f, complete: clamp(r.complete - (r.contStart ? 0.35 : 0), 0, 1),
       fit: clamp(1 - Math.abs(r.dur - ideal) / Math.max(1, (max - min)), 0, 1)
     };
     f.cue = Math.max(f.emotion, f.surprise, f.funny);
@@ -325,7 +357,8 @@ export function scoreCandidates({ units, words, loudness, scenes, duration, sett
     r.content = hasText ? clamp(hookW * f.hook + qW * f.question + 0.34 * f.cue + 0.22 * f.info + 0.10 * f.story, 0, 1) * textTrust : 0;
     const audioEv = hasText ? 0.28 * f.energy + 0.08 * f.variation : 0.45 * activity + 0.35 * f.energy + 0.10 * f.variation;
     const sceneEv = sceneRan ? (hasText ? 0.12 : 0.2) * f.scene : 0;
-    r.evidence = clamp(r.content + audioEv + sceneEv, 0, 1);
+    const visEv = (hasText ? 0.14 : 0.30) * f.visual;
+    r.evidence = clamp(r.content + audioEv + sceneEv + visEv, 0, 1);
     // STRUCTURE only scales down: whole sentences in and out, a focused passage, no intro/outro chatter, a plausible transcript
     const boundary = hasText ? 0.6 * r.endQ + 0.4 * r.startQ : 1;
     let meta = 1;
@@ -380,7 +413,9 @@ export function explain(c, units, words, hasText) {
   if (hasText && f.story >= 0.35) { cats.push('Story'); reasons.push('Narrative wording' + (ex.story.length ? q(ex.story) : '')); }
   if (c.au.emph >= 0.6) { cats.push('Energetic'); reasons.push('Delivered about ' + c.au.lift.toFixed(1) + ' dB louder than the normal speech level of this video'); }
   else if (c.au.dyn >= 0.6) reasons.push('More varied delivery than the rest of this video');
-  if (c.sceneRan && c.cuts > 0 && f.scene >= 0.3) { cats.push('Visual'); reasons.push(c.cuts + ' scene cut' + (c.cuts === 1 ? '' : 's') + ' detected in the picture'); }
+  if (c.vis && f.visual >= 0.4) { cats.push('Active picture'); reasons.push('The picture changes more than in ' + Math.round(c.vis.pctl * 100) + '% of this video (measured from pixel changes only; nothing in the image is recognised)'); }
+  if (c.vis && c.vis.shifts > 0 && f.scene >= 0.3 && !(c.cuts > 0)) { cats.push('Visual'); reasons.push(c.vis.shifts + ' gradual change' + (c.vis.shifts === 1 ? '' : 's') + ' in the look of the picture (fade or change of place)'); }
+  else if (c.sceneRan && c.cuts > 0 && f.scene >= 0.3) { cats.push('Visual'); reasons.push(c.cuts + ' scene cut' + (c.cuts === 1 ? '' : 's') + ' detected in the picture'); }
   if (hasText && c.endQ === 1 && c.startQ === 1) reasons.push('Starts and ends cleanly on a sentence and a pause');
   if (!hasText) reasons.push('Picked from sound activity only: there is no transcript, so what is said is unknown');
   if (!cats.length) cats.push(hasText ? 'Candidate' : 'Active moment');
@@ -390,7 +425,8 @@ export function explain(c, units, words, hasText) {
 
 /* at most 5 labels; the delivery/picture labels (Energetic, Visual) are measured evidence and are never the ones dropped */
 function pickLabels(cats) {
-  const delivery = cats.filter((c) => c === 'Energetic' || c === 'Visual'), content = cats.filter((c) => c !== 'Energetic' && c !== 'Visual');
+  const D = (c) => c === 'Energetic' || c === 'Visual' || c === 'Active picture';
+  const delivery = cats.filter(D), content = cats.filter((c) => !D(c));
   return content.slice(0, 5 - delivery.length).concat(delivery);
 }
 
@@ -530,26 +566,33 @@ function titleFrom(text) {
   weak  : weaker candidates (tier "weak"): some evidence, a strong gate missed. Never used to pad the list.
   stats.why : plain-language reasons, from measured numbers, when no strong clip was found.
 */
-export function analyzeVideo({ words, loudness, scenes, duration, settings }) {
+export function analyzeVideo({ words, loudness, scenes, visual, duration, settings }) {
+  if (!Array.isArray(scenes)) scenes = visual && visual.ran && Array.isArray(visual.cuts) ? visual.cuts : [];
   const hasText = Array.isArray(words) && words.length >= 5;
   const units = hasText ? buildUnits(words) : buildAudioUnits(loudness, duration);
   const mode = hasText ? 'transcript' : 'audio-visual';
   if (!units.length) return { mode, clips: [], weak: [], pool: [], stats: { units: 0, candidates: 0, note: 'No speech or sound activity was found in this video.', why: ['No speech or sound activity was found in this video.'] } };
-  const cands = scoreCandidates({ units, words: hasText ? words : [], loudness, scenes, duration, settings });
+  const cands = scoreCandidates({ units, words: hasText ? words : [], loudness, scenes, visual, duration, settings });
   const { clips, pool, weak } = selectClips(cands, { units, words: hasText ? words : [], duration, settings });
-  const stats = { units: units.length, candidates: cands.length, words: hasText ? words.length : 0, scenes: (scenes || []).length, scenesUsed: Array.isArray(scenes) && scenes.length > 0, windows: loudness.rmsDb.length };
+  const stats = { units: units.length, candidates: cands.length, words: hasText ? words.length : 0, scenes: (scenes || []).length, scenesUsed: Array.isArray(scenes) && scenes.length > 0, shiftsUsed: !!(visual && visual.ran && (visual.shifts || []).length), windows: loudness.rmsDb.length };
   const d = cands.diag;
   if (d) {
     const prof = INTENSITY[settings.intensity], tally = { evidence: 0, score: 0, content: 0, start: 0, end: 0 };
-    let bestLift = null, bestEv = 0;
-    for (const c of cands) { const fr = failReason(c, prof, hasText, 'strong'); if (fr && tally[fr] !== undefined) tally[fr]++; if (bestLift === null || c.au.lift > bestLift) bestLift = c.au.lift; if (c.evidence > bestEv) bestEv = c.evidence; }
-    stats.evidence = { baselineDb: d.baseline.base === null ? null : round(d.baseline.base, 1), spreadDb: round(d.baseline.spread, 1), bestLiftDb: bestLift === null ? null : round(bestLift, 1), bestEvidence: round(bestEv, 2), cues: d.cues, introOutroUnits: d.metaUnits, rejectedBy: tally };
-    if (!clips.length) stats.why = whyNone(stats.evidence, hasText, tally, cands.length, stats.scenesUsed);
+    let bestLift = null, bestEv = 0, bestVis = 0, bestVisPctl = 0;
+    for (const c of cands) { const fr = failReason(c, prof, hasText, 'strong'); if (fr && tally[fr] !== undefined) tally[fr]++; if (bestLift === null || c.au.lift > bestLift) bestLift = c.au.lift; if (c.evidence > bestEv) bestEv = c.evidence; if (c.vis && c.vis.f > bestVis) bestVis = c.vis.f; if (c.vis && c.vis.pctl > bestVisPctl) bestVisPctl = c.vis.pctl; }
+    stats.evidence = { baselineDb: d.baseline.base === null ? null : round(d.baseline.base, 1), spreadDb: round(d.baseline.spread, 1), bestLiftDb: bestLift === null ? null : round(bestLift, 1), bestEvidence: round(bestEv, 2), cues: d.cues, introOutroUnits: d.metaUnits, rejectedBy: tally, visual: Object.assign({}, d.visual, { bestVisualEvidence: round(bestVis, 2) }) };
+    if (!clips.length) stats.why = whyNone(stats.evidence, hasText, tally, cands.length, stats.scenesUsed, stats.shiftsUsed);
   }
   return { mode, clips, weak, pool, stats };
 }
 
-function whyNone(ev, hasText, tally, nCands, scenesUsed) {
+function visualWhy(ev) {
+  const v = ev.visual;
+  if (!v) return null;
+  if (!v.used) return 'Picture activity was not used: ' + v.reason + '.';
+  return v.bestVisualEvidence >= 0.3 ? 'Some moments are visually busier than usual (pixel change only), but without matching speech evidence they cannot make a strong highlight.' : 'The picture changes at a fairly steady rate (median ' + Math.round(v.median * 1000) / 10 + '% of pixels per 0.5 s): no moment stands out visually (pixel change only; nothing in the image is recognised).';
+}
+function whyNone(ev, hasText, tally, nCands, scenesUsed, shiftsUsed) {
   const why = [];
   if (!nCands) {
     why.push('No passage of the requested length could be built: the speech and pauses found do not form a stretch of that length with whole sentences' + (hasText ? ' (a long run of words with no sentence ending, or a pause of more than 6 s, ends a passage).' : '.'));
@@ -568,7 +611,8 @@ function whyNone(ev, hasText, tally, nCands, scenesUsed) {
     if (ev.introOutroUnits) why.push(ev.introOutroUnits + ' line(s) are intro or sign-off talk (“today I’m going to…”, “thank you”, “bye”), which are not clipped.');
     if (tally.start + tally.end) why.push('Some passages that had a little evidence were rejected because they start on a connecting word (“so”, “and”, “but”…) or end mid-sentence.');
   }
-  why.push(scenesUsed ? 'Scene cuts were detected, but not enough to carry a clip.' : 'No scene cuts were available (see “Scene detection” for whether it ran).');
+  why.push(scenesUsed ? 'Scene cuts were detected, but not enough to carry a clip.' : 'No hard scene cuts were found' + (shiftsUsed ? ' (gradual picture changes were found, but not enough to carry a clip)' : '') + '.');
+  const vw = visualWhy(ev); if (vw) why.push(vw);
   return why;
 }
 

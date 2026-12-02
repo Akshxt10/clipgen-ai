@@ -74,6 +74,14 @@ Result states: `ran` / `ran partly` / `not run: this browser could not read the 
 It only notices that the picture changed. It does **not** understand faces, action or what is shown. Tested in headless Chromium on synthetic videos with ffmpeg (hard cuts found at the right
 times; a pan and a moving picture give none); **iPhone Safari is untested**: if it makes Safari stop, untick "Look at the picture for scene changes" (the recovery banner says so).
 
+### Picture activity (after the fourth iPhone run: 90 frames, 0 cuts, 91 % of words on sound, 0 strong / 0 weaker)
+Zero cuts does not mean nothing visual happened, so `scenes.js` now also measures **how much of the picture changes over time** and **gradual changes**, from the same 64×36 frames (no extra memory):
+- **Activity** = the share of pixels that changed by ≥ 24/255 between neighbouring samples (scaled to a 0.5 s step). **Gradual change** = the brightness histogram of the next ~2 s differs clearly from the previous ~2 s without a hard cut (fade, dissolve, change of place). A pan or constant movement does not change the histogram, so it is neither a cut nor a gradual change.
+- **Pixels only.** It cannot tell a person from a game character or an action from a camera shake, and the page says so ("pixel change only, nothing in the image is recognised"). No model is used, so nothing depends on WebGPU/WebCodecs.
+- **Used only relative to the same video** (median and spread of its own activity): a constantly busy picture (continuous camera movement, busy game) is level and counts for nothing; a nearly static picture gives no signal and is reported as "almost static"; a single flash is ignored (a clip needs a quarter of its moments clearly above normal and busier than 60 % of the video).
+- **Combined, never alone.** It adds a modest amount of evidence next to speech and audio evidence. A clip still needs speech content evidence (the content gate), a clean start and end, and the same intro/sign-off, connecting-word, length and no-overlap rules. A fixture passage that is only a *weaker* candidate on speech alone becomes a *strong* clip when the picture is clearly busier than usual at that moment; the same passage stays weaker when the picture is uniformly busy, flashes once, or is busy somewhere else. Boring speech with a busy picture is still "no strong highlights", and the reason says so.
+- Status stays honest: ran / ran partly / not run (reason) / failed / turned off. Picture data is passed to scoring only if the step really ran. Tested in headless Chromium on synthetic videos with known motion, hard cuts, a cross-fade, a pan and a static picture. **iPhone Safari is still untested for this.**
+
 ## Memory safety and crash recovery (after a real-iPhone run stopped during “Recognize your speech”)
 The cause on that phone is NOT confirmed (the sandbox cannot see iPhone memory). Two likely contributors were removed, and recovery was added:
 - The video engine stays loaded while Whisper loads → it is now released right after the audio is extracted.
@@ -103,6 +111,7 @@ The cause on that phone is NOT confirmed (the sandbox cannot see iPhone memory).
 - `page.test.mjs`: the real page in headless Chromium with stand-ins (native ffmpeg for the engine, fixture words for the recognizer).
   Also: offset start, nothing recognized, short clip, silent video, blocked CDN, no audio track, the real 82-word transcript, scene detection ran / could not run / turned off.
 - `selection.test.mjs`: the real 82-word transcript and the edge cases (long opening, quiet-but-meaningful, loud-but-uninteresting, connecting-word start, garbled text, no-good-highlight, scene cuts alone).
+- `visual.test.mjs`: picture activity combined with speech/audio (steady narration + busy picture, uniform/flash/elsewhere activity, static picture, no transcript, intro/sign-off, connecting words, no useful moments, the exact 82-word transcript).
 - `scenes.test.mjs`: cut detection, failure/partial/cancel paths with a fake browser, and the real sampler in Chromium on synthetic videos.
 Real Whisper recognition and the quality of picks on real content are **not** testable in the sandbox.
 
