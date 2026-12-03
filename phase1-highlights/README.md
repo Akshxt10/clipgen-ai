@@ -91,6 +91,19 @@ A narrated, even-toned video can be perfectly usable and still have no *dramatic
 - **Honest labels**: the section says these are not highlights and that nothing is unusually emotional, surprising or emphatic. If a transcript is largely garbled, or every passage fails these rules, nothing is listed and the verdict explains why. A weaker candidate sitting on a coherent segment is not listed twice. One clip is still exported at a time; memory protections are unchanged.
 - Tests: `tests/coherent.test.mjs` (the real 82-word transcript as a regression fixture with generated, varied timings — no expected timestamps are hard-coded). **Whether these segments are good on your iPhone is not verified until you test it.**
 
+### Sound check and speech gate (after the bear clip IMG_4563.mov: no talking, no music → "[MUSIC PLAYING]", 2 words)
+**Root cause (reproduced in `tests/speech-gate.test.mjs`).** Speech recognition invents text on audio with no speech ("[MUSIC PLAYING]", "[BLANK_AUDIO]", "Thank you."). With word timestamps the tag arrives split over several chunks (`"[MUSIC"`, `"PLAYING]"`), and the existing caption filter in `phase0-speech/captions.js` (left untouched on purpose) only drops a chunk whose brackets open and close in the same chunk. Both halves slipped through as "2 words". The recogniser also ran on every video with no check that there was any speech.
+
+**What changed (Phase 1 only):**
+- `audio-class.js` — a **sound check** with no model and no download: silence / ambient / music / speech / mixed / unclear per 0.5 s, from measured features (level, syllable-rate rhythm, loudness depth, pitch, tonal peaks, beat, voice-band share, spectral change). The report shows the numbers. **Confidence is "high" only for silence (a direct level measurement); everything else is "medium" at best, usually "low".** A single steady tone or hum is not called music.
+- `speech-gate.js` — removes sound tags even when split across chunks (recorded as the recogniser's **claims**, never as evidence: a "[MUSIC PLAYING]" tag does not prove music, only the sound check speaks about the audio), and removes stock phrases / repetition loops ("Thank you.", "Thanks for watching", "you you you", "subtitles by …") **only where the sound under them is not speech-like**. Everything removed is listed in the report.
+- **Speech recognition is skipped** when ≥85% of the time is silence/ambient and nothing scores as speech-like. Doubt → it still runs. Tick **"Always run speech recognition"** to force it. If you decline nothing else changes.
+- Video with no speech: the verdict says what the sound is and why nothing is listed; no "loudness-only guesses" are made from wind or room tone. Picture-based highlights for videos without speech are **not built yet** (planned, not started).
+- Report lines: `SOUND CHECK`, `SOUND EVIDENCE`, `SOUND CAVEAT`, `SPEECH RECOGNITION: ran/SKIPPED`, `SPEECH GATE`, `RECOGNISER CLAIMED MUSIC … UNVERIFIED`.
+
+**Honest limits.** The classifier's thresholds are hand-set and were tested on **synthetic** sounds only (`tests/synth.mjs`: noises, music-like, a crude speech model). **It has not been tested on any real recording**, so its real-world accuracy is unknown. Known weak spots: speech buried in wind can be labelled music; crowd babble, singing and bear growls are untested; a very quiet, steady real-world scene might be called silence. The skip rule is deliberately cautious for that reason, and the checkbox overrides it.
+Tests: `tests/audio-class.test.mjs`, `tests/speech-gate.test.mjs`, and new page tests (silent / ambient / forced / music / speech-like).
+
 ## Memory safety and crash recovery (after a real-iPhone run stopped during “Recognize your speech”)
 The cause on that phone is NOT confirmed (the sandbox cannot see iPhone memory). Two likely contributors were removed, and recovery was added:
 - The video engine stays loaded while Whisper loads → it is now released right after the audio is extracted.
@@ -121,6 +134,7 @@ The cause on that phone is NOT confirmed (the sandbox cannot see iPhone memory).
   Also: offset start, nothing recognized, short clip, silent video, blocked CDN, no audio track, the real 82-word transcript, scene detection ran / could not run / turned off.
 - `selection.test.mjs`: the real 82-word transcript and the edge cases (long opening, quiet-but-meaningful, loud-but-uninteresting, connecting-word start, garbled text, no-good-highlight, scene cuts alone).
 - `visual.test.mjs`: picture activity combined with speech/audio (steady narration + busy picture, uniform/flash/elsewhere activity, static picture, no transcript, intro/sign-off, connecting words, no useful moments, the exact 82-word transcript).
+- `audio-class.test.mjs`, `speech-gate.test.mjs`, `synth.mjs`: sound check and speech gate on synthetic sounds.
 - `coherent.test.mjs`: the coherent-segments fallback (real transcript regression, loudness independence, garbled / filler / intro-only inputs, separation from strong clips).
 - `scenes.test.mjs`: cut detection, failure/partial/cancel paths with a fake browser, and the real sampler in Chromium on synthetic videos.
 Real Whisper recognition and the quality of picks on real content are **not** testable in the sandbox.

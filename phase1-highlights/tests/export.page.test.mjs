@@ -27,6 +27,16 @@ execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=320x180:
   'aevalsrc=0.004*sin(2*PI*50*t)+0.07*sin(2*PI*300*t)*(between(t\\,2\\,30)+between(t\\,140\\,147))+0.5*sin(2*PI*300*t)*(between(t\\,60\\,90)+between(t\\,110\\,130)):s=44100:d=150',
   '-c:v', 'libvpx', '-b:v', '200k', '-deadline', 'realtime', '-cpu-used', '8', '-c:a', 'libopus', '-y', src]);
 
+// Same level pattern with SPEECH-LIKE synthetic sound (tests/synth.mjs) for the one test that needs the recogniser to run unforced and find nothing.
+import * as SYN from './synth.mjs';
+const speechyWav = join(work, 'speechy.wav');
+{ const R = SYN.RATE, a = SYN.hum(150, 5, -62), put = (t0, sec, lvl, seed) => a.set(SYN.speechLike(sec, { seed, levelDb: lvl }), Math.round(t0 * R));
+  put(2, 28, -40, 11); put(140, 7, -40, 12); put(60, 30, -24, 13); put(110, 20, -24, 14); let pk = 0; for (const v of a) pk = Math.max(pk, Math.abs(v)); if (pk > 0.9) for (let i = 0; i < a.length; i++) a[i] *= 0.9 / pk;
+  const b = Buffer.alloc(44 + a.length * 2); b.write('RIFF', 0); b.writeUInt32LE(36 + a.length * 2, 4); b.write('WAVEfmt ', 8); b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22); b.writeUInt32LE(R, 24); b.writeUInt32LE(R * 2, 28); b.writeUInt16LE(2, 32); b.writeUInt16LE(16, 34); b.write('data', 36); b.writeUInt32LE(a.length * 2, 40);
+  for (let i = 0; i < a.length; i++) b.writeInt16LE(Math.round(a[i] * 32767), 44 + i * 2); writeFileSync(speechyWav, b); }
+const speechySrc = join(work, 'speechy.webm');
+execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=15:d=150', '-i', speechyWav, '-c:v', 'libvpx', '-b:v', '200k', '-deadline', 'realtime', '-cpu-used', '8', '-c:a', 'libopus', '-y', speechySrc]);
+
 const server = http.createServer((req, res) => {
   const p = join(root, decodeURIComponent(req.url.split('?')[0]).replace(/\/$/, '/index.html'));
   if (!p.startsWith(root) || !existsSync(p) || statSync(p).isDirectory()) { res.writeHead(404); return res.end('nf'); }
@@ -48,12 +58,13 @@ const FIXTURE = [
   [140, 'okay that is all for now, see you in the next one.']
 ].flatMap(([s, t]) => W(t, s));
 
-async function newPage(ctx, { recognizer = 'fixture', share = false } = {}) {
+async function newPage(ctx, { recognizer = 'fixture', share = false, source = null } = {}) {
+  const srcFile = source || src;
   const page = await ctx.newPage();
   const wd = mkdtempSync(join(work, 'wd-'));
   const errors = []; page.on('pageerror', (e) => errors.push(String(e)));
   const procs = new Set();
-  const map = (a) => a.map((x) => x === '/mnt/input_media' ? src : x.replace(/\/sub\.ass/g, 'sub.ass').replace(/fontsdir=\/fonts/g, 'fontsdir=fonts'));
+  const map = (a) => a.map((x) => x === '/mnt/input_media' ? srcFile : x.replace(/\/sub\.ass/g, 'sub.ass').replace(/fontsdir=\/fonts/g, 'fontsdir=fonts'));
   await page.exposeFunction('__nExec', (args) => new Promise((resolveP) => {
     const p = spawn('ffmpeg', map(args), { cwd: wd }); procs.add(p);
     let buf = '';
@@ -104,12 +115,14 @@ async function newPage(ctx, { recognizer = 'fixture', share = false } = {}) {
   await page.goto(base + 'index.html');
   return { page, errors, wd };
 }
+const o_file = (set) => (set && set.file) || src;
 async function analyse(page, set) {
-  await page.setInputFiles('#file', src);
+  const file = o_file(set); await page.setInputFiles('#file', file);
   const o = Object.assign({ startSec: 0, lenSec: 150, numClips: 3, minLen: 10, maxLen: 35 }, set || {});
-  const intensity = o.intensity; delete o.intensity;
+  const intensity = o.intensity; delete o.intensity; const gate = !!o.gate; delete o.gate; delete o.file;
   for (const [k, v] of Object.entries(o)) await page.fill('#' + k, String(v));
   if (intensity) await page.selectOption('#intensity', intensity);
+  if (!gate) await page.check('#forceAsr');            // plumbing test: the source uses tones as stand-in speech, which the sound check correctly does not treat as speech
   await page.click('#btnRun');
   await page.waitForSelector('#resultCard:not(.hidden)', { timeout: 120000 });
 }
@@ -332,8 +345,8 @@ test('video engine cannot start: the export stops with a clear message instead o
 
 test('no recognized words: the clip still exports as a valid 9:16 MP4, with NO caption filter and an honest note (nothing invented)', async () => {
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
-  const { page, errors } = await newPage(ctx, { recognizer: 'empty' });
-  await analyse(page, { minLen: 10, maxLen: 40 });
+  const { page, errors } = await newPage(ctx, { recognizer: 'empty', source: speechySrc });
+  await analyse(page, { minLen: 10, maxLen: 40, file: speechySrc, gate: true });
   await page.click('#btnSelNone'); await page.check('#pick_0');
   await resetCounters(page);
   await page.click('#btnExport'); await waitFinished(page, 1);

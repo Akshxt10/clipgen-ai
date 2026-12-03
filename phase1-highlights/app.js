@@ -19,10 +19,12 @@ import { analyzeVideo, normalizeSettings } from './analyze.js';
 import { loudnessFromPcm } from './loudness.js';
 import { sampleVideo, summarize } from './scenes.js';
 import { checkClips } from './checks.js';
+import { classifyAudio, decideAsr, soundLine } from './audio-class.js';
+import { filterTranscript, noSpeechResult } from './speech-gate.js';
 import { planChunks, checkpointKey, transcribeChunked } from './asr-chunks.js';
 import { clipWindow, buildClipCaptions, exportArgs, parseProbe, judgeOutput, progressFromLog, safeFileName, runExportQueue, captionVisibility, BAND, VF_BASE, OUT_W, OUT_H } from './export.js';
 
-const VERSION = 'highlights-v3';
+const VERSION = 'highlights-v4';
 const FLAG_KEY = 'clipgen-highlights-run';
 const CKPT_KEY = 'clipgen-highlights-ckpt';
 const RATE = 16000;
@@ -35,6 +37,7 @@ const STEPS = [
   ['source', 'Open your video', 2],
   ['audio', 'Extract the audio', 6],
   ['loud', 'Measure loudness', 2],
+  ['sound', 'Check what the sound is', 2],
   ['scenes', 'Look for scene changes', 5],
   ['model', 'Load the speech model', 22],
   ['asr', 'Recognize your speech', 40],
@@ -218,7 +221,17 @@ async function stepLoud() {
   addLog('[highlights] video engine released before speech recognition');
   return { note: v.length + ' windows · ' + run.rec.loudness.minDb + ' to ' + run.rec.loudness.maxDb + ' dB\nvideo engine released to free memory' };
 }
+/* Sound check (audio-class.js): silence / ambient / music / speech, with the measured evidence. Decides whether speech recognition runs at all. */
+async function stepSound() {
+  run.sound = classifyAudio(run.pcm, RATE);
+  const d = run.soundDecision = decideAsr(run.sound, { force: !!run.opts.forceAsr });
+  const k = run.sound;
+  run.rec.sound = { method: k.method, overall: k.overall, confidence: k.confidence, confidenceValue: k.confidenceValue, shares: k.shares, speechSeconds: k.speechSeconds, speechLikeSeconds: k.speechLikeSeconds, maxSpeechScore: k.maxSpeechScore, features: k.features, evidence: k.evidence, caveat: k.caveat, decision: d };
+  addLog('[sound] ' + k.overall + ' (' + k.confidence + ') · ' + d.reason);
+  return { status: d.runAsr ? 'ok' : 'warn', note: soundLine(k, d) };
+}
 async function stepModel() {
+  if (run.soundDecision && !run.soundDecision.runAsr) return { status: 'warn', note: 'skipped — not needed: ' + run.soundDecision.reason };
   const spec = MODELS[run.opts.model];
   run.label = 'Loading the speech model …';
   run.makeRec = () => (st.rec = createRecognizer({
@@ -233,6 +246,10 @@ async function stepModel() {
   return { note: spec.id + ' · ' + r.lib };
 }
 async function stepAsr() {
+  if (run.soundDecision && !run.soundDecision.runAsr) {
+    run.words = []; run.raw = null; run.rec.asrSkipped = { reason: run.soundDecision.reason };
+    return { status: 'warn', note: 'skipped — no credible speech, so nothing could be invented.\nYou can force it on with “Always run speech recognition”.' };
+  }
   // Recognize in parts of ~20 s (cut at pauses), one after another. Each finished part is saved, the speech engine is rebuilt
   // every 4 parts to return its memory, and a retry after a crash continues from the saved parts.
   const o = run.opts;
@@ -265,7 +282,11 @@ async function stepAsr() {
     const err = new Error(msg(e) + hint); err.step = 'asr'; throw err;
   }
   run.raw = r;
-  run.words = normalizeWords(r.chunks, run.dur);
+  // Whisper writes sound tags (split over several word chunks) and stock phrases over non-speech sound: remove them BEFORE the words are built
+  const gate = run.gate = filterTranscript(r.chunks, run.sound);
+  run.rec.gate = { before: gate.before, after: gate.after, tags: gate.removed.tags, stock: gate.removed.stock, claims: gate.claims, lines: gate.lines };
+  gate.lines.forEach((l) => addLog('[gate] ' + l));
+  run.words = normalizeWords(gate.chunks, run.dur);
   run.rec.asr = { timing: r.timing || 'word', ms: Math.round(r.ms), lib: (st.rec && run.rec.model && run.rec.model.lib) || null, rawChunks: (r.chunks || []).length, words: run.words.length, parts: r.parts.length, resumedParts: r.resumed, recycles: r.recycles, plan: plan.map((p) => p.s + '-' + p.e), partMs: r.parts.map((p) => Math.round(p.ms)) };
   await memSnap('after-asr');
   const rtf = r.ms ? (run.dur * 1000) / r.ms : 0;
@@ -305,7 +326,11 @@ async function stepAnalyze() {
   // Scene cuts are passed only if scene detection really ran. The settings are used exactly as chosen: nothing is relaxed to reach the requested count.
   const cuts = run.scene && run.scene.ran ? run.scene.cuts : [];
   const visual = run.scene && run.scene.ran ? run.scene : null;     // picture activity is used only if the picture was really read
-  const res = analyzeVideo({ words: run.words, loudness: run.loud, scenes: cuts, visual, duration: run.dur, settings, asr: run.rec.model ? { model: run.rec.model.id } : null });
+  // No speech to build on and the sound is silence / steady ambient noise: nothing is listed (a "loudness-only guess" from wind or room tone would mean nothing)
+  const noSpeech = run.words.length < 5 && run.sound && (run.sound.overall === 'silence' || run.sound.overall === 'ambient');
+  const res = noSpeech
+    ? noSpeechResult({ sound: run.sound, decision: run.soundDecision, scenes: cuts.length, gate: run.gate, asrRan: !!run.rec.asr })
+    : analyzeVideo({ words: run.words, loudness: run.loud, scenes: cuts, visual, duration: run.dur, settings, asr: run.rec.model ? { model: run.rec.model.id } : null });
   const want = o.numClips;
   run.analysis = res;
   run.clips = res.clips;                                  // strong highlights (or, with no transcript, loudness-only guesses)
@@ -397,11 +422,13 @@ function verdictFor(ok, err) {
     return { kind: 'warn', title: 'No strong highlights — ' + n + ' best coherent segment' + (n === 1 ? '' : 's') + ' found', body: 'No passage here is unusually emotional, surprising or emphatic, so nothing is called a highlight. The segment' + (n === 1 ? ' below is' : 's below are') + ' the most complete, self-contained passage' + (n === 1 ? '' : 's') + ' from the transcript (confidence: ' + (low === n ? 'low' : low ? 'mixed' : 'medium') + ').\n' + why.join('\n') + '\n' + sceneLine() + '\nThese are not guaranteed to do well. Preview each one and check the words.' };
   }
   if (!run.clips.length) {
-    return { kind: 'bad', title: 'No strong highlights found', body: why.join('\n') + '\n' + sceneLine() + (run.weak.length ? '\n' + run.weak.length + ' weaker candidate(s) are listed below. They failed a quality check, so treat them as maybes, not highlights.' : '\nNothing is listed because forcing weak clips would not help you. Try a longer part of the video, or a video with more varied speech.') + ((run.analysis.stats.coherentWhy || []).length ? '\nNo coherent segment either: ' + run.analysis.stats.coherentWhy.join(' ') : '') };
+    return { kind: 'bad', title: 'No strong highlights found', body: (run.sound ? soundLine(run.sound, run.soundDecision) + '\n' : '') + (run.gate && run.gate.lines.length ? run.gate.lines.join('\n') + '\n' : '') + why.join('\n') + '\n' + sceneLine() + (run.weak.length ? '\n' + run.weak.length + ' weaker candidate(s) are listed below. They failed a quality check, so treat them as maybes, not highlights.' : run.analysis.mode === 'no-speech' ? '' : '\nNothing is listed because forcing weak clips would not help you. Try a longer part of the video, or a video with more varied speech.') + ((run.analysis.stats.coherentWhy || []).length ? '\nNo coherent segment either: ' + run.analysis.stats.coherentWhy.join(' ') : '') };
   }
   const issues = [];
   if (!run.check.ok) issues.push('Some automatic checks failed: ' + run.check.problems.slice(0, 3).join('; '));
   if (run.analysis.mode !== 'transcript') issues.push('No usable transcript, so these are loudness-only guesses. Nothing is known about what is said.');
+  if (run.analysis.mode !== 'transcript' && run.sound && (run.sound.overall === 'music' || run.sound.overall === 'unclear')) issues.push(soundLine(run.sound, run.soundDecision) + ' Loudness peaks in ' + (run.sound.overall === 'music' ? 'music' : 'sound like this') + ' are not highlights, so treat these guesses with extra suspicion.');
+  if (run.gate && run.gate.lines.length) issues.push(run.gate.lines.join(' '));
   if (run.shortfall) issues.push('You asked for ' + run.shortfall.asked + '; only ' + run.shortfall.found + ' met the quality bar, so the list was not padded.' + (run.weak.length ? ' ' + run.weak.length + ' weaker candidate(s) are listed separately.' : ''));
   const warned = run.clips.filter((c) => c.caveats && c.caveats.length).length;
   if (warned) issues.push(warned + ' of the clips carry a ⚠ warning — see the cards.');
@@ -420,6 +447,7 @@ function showResult(ok, errMsg) {
   else { $('#clips').innerHTML = ''; $('#wave').classList.add('hidden'); $('#exportBar').classList.add('hidden'); $('#exportCheck').classList.add('hidden'); }
   const m = [];
   const row = (k, val) => m.push('<tr><td>' + esc(k) + '</td><td>' + esc(val) + '</td></tr>');
+  if (run.sound) row('Sound check', run.sound.overall + ' · ' + run.sound.confidence + ' confidence' + (run.soundDecision && !run.soundDecision.runAsr ? ' · speech recognition skipped' : ''));
   if (run.rec.model) row('Speech model', run.rec.model.id + ' · ' + run.rec.model.lib);
   if (run.rec.asr) row('Recognition', run.rec.asr.words + ' words · ' + sec(run.rec.asr.ms) + ' · ' + ((run.dur * 1000) / run.rec.asr.ms).toFixed(2) + '× real-time');
   row('Scene detection', run.scene ? run.scene.text : 'not run (stopped before this step)');
@@ -440,6 +468,16 @@ function buildReport(ok, errMsg) {
   if (r.source) L.push('SOURCE: ' + r.source.name + ' · ' + r.source.sizeMB + ' MB · duration ' + r.source.durationSec + ' s · ' + r.source.how);
   if (r.audio) L.push('AUDIO: ' + r.audio.seconds + ' s · level ' + r.audio.rmsDb + ' dBFS · extracted in ' + sec(r.audio.ms));
   if (r.loudness) L.push('LOUDNESS: ' + JSON.stringify(r.loudness));
+  if (r.sound) {
+    L.push('SOUND CHECK: ' + r.sound.overall + ' · ' + r.sound.confidence + ' confidence (' + r.sound.confidenceValue + ') · method ' + r.sound.method + ' · shares ' + JSON.stringify(r.sound.shares) + ' · speech seconds ' + r.sound.speechSeconds + ' (speech-like ' + r.sound.speechLikeSeconds + ', best score ' + r.sound.maxSpeechScore + ')');
+    L.push('SOUND EVIDENCE: ' + r.sound.evidence.join(' ') + ' · medians ' + JSON.stringify(r.sound.features));
+    L.push('SOUND CAVEAT: ' + r.sound.caveat);
+    L.push('SPEECH RECOGNITION: ' + (r.sound.decision.runAsr ? 'ran' : 'SKIPPED') + ' · ' + r.sound.decision.reason + (run.opts.forceAsr ? ' · forced on by the user' : ''));
+  }
+  if (r.gate) {
+    L.push('SPEECH GATE: ' + r.gate.before + ' recognised chunk(s) → ' + r.gate.after + ' kept · sound tags removed ' + r.gate.tags.length + (r.gate.tags.length ? ' [' + r.gate.tags.map((t) => t.text).join(' | ') + ']' : '') + ' · stock phrases removed ' + r.gate.stock.length + (r.gate.stock.length ? ' [' + r.gate.stock.map((t) => t.text + ' (speech score ' + t.speechScore + ')').join(' | ') + ']' : ''));
+    if (r.gate.claims.musicTags) L.push('RECOGNISER CLAIMED MUSIC ' + r.gate.claims.musicTags + '× — UNVERIFIED (not used). The sound check says: ' + (r.sound ? r.sound.overall : 'not run') + '.');
+  }
   if (r.asr) L.push('ASR: timing=' + r.asr.timing + ' · ' + r.asr.words + ' words in ' + sec(r.asr.ms) + ' · ' + r.model.id + ' · ' + r.asr.lib);
   if (r.asr) L.push('ASR PARTS: ' + r.asr.parts + ' (reused ' + r.asr.resumedParts + ', engine rebuilt ' + r.asr.recycles + '×) · plan ' + r.asr.plan.join(' ') + ' · ms per part ' + r.asr.partMs.join(','));
   if (r.asrFailure) L.push('ASR FAILURE: stopped in part ' + (r.asrFailure.failedPart + 1) + ' of ' + r.asrFailure.partsTotal + ' · parts saved ' + r.asrFailure.partsDone);
@@ -728,7 +766,8 @@ async function start() {
   const opts = {
     file, model: $('#model').value, start: num('startSec', 0, 0, 100000), len: num('lenSec', 60, 5, MAX_WINDOW),
     numClips: Math.round(num('numClips', 3, 1, 10)), minLen: num('minLen', 10, 5, 120), maxLen: num('maxLen', 30, 8, 180), intensity: $('#intensity').value,
-    useScenes: !!($('#useScenes') && $('#useScenes').checked)
+    useScenes: !!($('#useScenes') && $('#useScenes').checked),
+    forceAsr: !!($('#forceAsr') && $('#forceAsr').checked)
   };
   revokeExportUrls();                       // clips exported from an earlier analysis are released
   if (st.videoUrl) { try { URL.revokeObjectURL(st.videoUrl); } catch (_) { /* ignore */ } st.videoUrl = null; $('#vid').removeAttribute('src'); }
@@ -748,6 +787,7 @@ async function start() {
     await doStep('source', stepSource);
     await doStep('audio', stepAudio);
     await doStep('loud', stepLoud);
+    await doStep('sound', stepSound);
     await doStep('scenes', stepScenes);
     await doStep('model', stepModel);
     await doStep('asr', stepAsr);

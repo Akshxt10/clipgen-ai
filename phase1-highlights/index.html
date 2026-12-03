@@ -33,6 +33,8 @@
     </div>
     <label class="radio" style="display:block;margin:8px 0"><input type="checkbox" id="useScenes" checked> Look at the picture for scene changes</label>
     <p class="note">Takes a few small, low-resolution frames (nothing stored or uploaded, about 1 minute at most) and measures how much the picture changes over time (cuts, fades, busy vs. calm moments). It only measures pixels: it does not recognise people, objects or action. If this step ever makes Safari stop, untick it. The report says whether it really ran.</p>
+    <label class="radio" style="display:block;margin:8px 0"><input type="checkbox" id="forceAsr"> Always run speech recognition</label>
+    <p class="note">Normally the page first checks what the sound is (silence, steady noise, music, speech). If there is clearly no speech, it skips speech recognition, because that model invents words (such as “[MUSIC PLAYING]” or “Thank you.”) over sound with no speech. Tick this to run it anyway.</p>
     <label for="model">Speech model</label>
     <select id="model"></select>
     <button id="btnRun" class="btn" disabled>▶ Find highlights</button>

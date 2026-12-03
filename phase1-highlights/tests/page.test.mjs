@@ -44,10 +44,27 @@ execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=0x303060:s=
 const noAudio = join(work, 'noaudio.webm');
 execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=15:d=10', '-an', '-c:v', 'libvpx', '-b:v', '100k', '-deadline', 'realtime', '-cpu-used', '8', '-y', noAudio]);
 
+// Same 150 s level pattern as `src`, but the "speech" regions are SPEECH-LIKE synthetic sound (tests/synth.mjs), not tones, so the sound check sees something
+// speech-like (a pure tone is, correctly, not speech). Used where a test needs the recogniser to run WITHOUT being forced.
+function wavOf(x, rate) { const b = Buffer.alloc(44 + x.length * 2); b.write('RIFF', 0); b.writeUInt32LE(36 + x.length * 2, 4); b.write('WAVEfmt ', 8); b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22); b.writeUInt32LE(rate, 24); b.writeUInt32LE(rate * 2, 28); b.writeUInt16LE(2, 32); b.writeUInt16LE(16, 34); b.write('data', 36); b.writeUInt32LE(x.length * 2, 40); for (let i = 0; i < x.length; i++) b.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(x[i] * 32767))), 44 + i * 2); return b; }
+const speechyWav = join(work, 'speechy.wav');
+{ const R = SYN.RATE, a = SYN.hum(150, 5, -62), put = (t0, sec, lvl, seed) => { const sp = SYN.speechLike(sec, { seed, levelDb: lvl }); a.set(sp, Math.round(t0 * R)); };
+  put(2, 28, -40, 11); put(140, 7, -40, 12); put(60, 30, -24, 13); put(110, 20, -24, 14); let pk = 0; for (const v of a) pk = Math.max(pk, Math.abs(v)); if (pk > 0.9) for (let i = 0; i < a.length; i++) a[i] *= 0.9 / pk; writeFileSync(speechyWav, wavOf(a, R)); }
+const speechySrc = join(work, 'speechy.webm');
+execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=15:d=150', '-i', speechyWav, '-c:v', 'libvpx', '-b:v', '200k', '-deadline', 'realtime', '-cpu-used', '8', '-c:a', 'libopus', '-y', speechySrc]);
+
+// 22 s videos with NO speech and a plain picture (like the bear clip IMG_4563.mov: no music, no talking), plus music-only and speech-like ones. SYNTHETIC audio.
+function avWith(name, x, secs) { const wav = join(work, name + '.wav'); writeFileSync(wav, wavOf(x, SYN.RATE)); const out = join(work, name + '.webm'); execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=15:d=' + secs, '-i', wav, '-t', String(secs), '-c:v', 'libvpx', '-b:v', '100k', '-deadline', 'realtime', '-cpu-used', '8', '-c:a', 'libopus', '-y', out]); return out; }
+const ambientSrc = avWith('ambient', SYN.mix([SYN.footsteps(22, 4, -32), 0], [SYN.wind(22, 5, -38), 0]), 22);
+const musicSrc = avWith('music', SYN.musicLike(22, { seed: 3 }), 22);
+const talkSrc = avWith('talk', SYN.speechLike(22, { seed: 7 }), 22);
+const silentSrc = avWith('silentwav', SYN.digitalSilence(22), 22);
+
 // Plan of the 150 s source, computed the same way the page does (same audio, same code), so the stand-in recognizer
 // can tell which part of the recording it is being asked about — also after a resume.
 import { planChunks } from '../asr-chunks.js';
 import { loudnessFromPcm } from '../loudness.js';
+import * as SYN from './synth.mjs';
 const rawPcm = execFileSync('ffmpeg', ['-v', 'error', '-ss', '0', '-i', src, '-t', '150', '-map', '0:a:0', '-vn', '-ac', '1', '-ar', '16000', '-f', 'f32le', '-'], { maxBuffer: 1 << 28 });
 const PCM = new Float32Array(rawPcm.buffer.slice(rawPcm.byteOffset, rawPcm.byteOffset + rawPcm.byteLength - (rawPcm.byteLength % 4)));
 const PLAN = planChunks(loudnessFromPcm(PCM, 16000, 0.25), PCM.length / 16000);
@@ -139,6 +156,9 @@ async function newPage(ctx, { recognizer, source }) {
       };
     }
     if (useRecognizer === 'empty') window.__CLIPGEN_TEST__.recognize = async () => ({ text: '', chunks: [] });
+    // what Whisper does on audio with no speech: the music tag split over two word chunks (the reported case) and a stock phrase
+    if (useRecognizer === 'hallucinate') window.__CLIPGEN_TEST__.recognize = async () => ({ text: '[MUSIC PLAYING] Thank you.', chunks: [{ text: ' [MUSIC', timestamp: [0, 1.2] }, { text: ' PLAYING]', timestamp: [1.2, 2.4] }, { text: ' Thank', timestamp: [5, 5.4] }, { text: ' you.', timestamp: [5.4, 6] }] });
+    { const f = window.__CLIPGEN_TEST__.recognize; if (f) window.__CLIPGEN_TEST__.recognize = async (...a) => { window.__asrCalls = (window.__asrCalls || 0) + 1; return f(...a); }; }
   }, { useRecognizer: recognizer, fixture: recognizer === 'report' ? REAL_WORDS : FIXTURE, planFps: PLAN_FPS, planStarts: PLAN.map((p) => p.s) });
   await page.goto(base + 'index.html');
   return { page, errors };
@@ -146,7 +166,11 @@ async function newPage(ctx, { recognizer, source }) {
 async function runIt(page, file, set) {
   await page.setInputFiles('#file', file);
   const o = Object.assign({ startSec: 0, lenSec: 150, numClips: 3, minLen: 15, maxLen: 35 }, set || {});
+  // The pipeline tests below use steady TONES as stand-ins for speech (a tone with a level pattern). The sound check correctly says a pure tone is
+  // not speech, so these tests tick "Always run speech recognition" to exercise the rest of the pipeline. The gate itself is tested without it (gate: true).
+  const gate = !!o.gate; delete o.gate;
   for (const [k, v] of Object.entries(o)) await page.fill('#' + k, String(v));
+  if (!gate) await page.check('#forceAsr');
   await page.click('#btnRun');
   await page.waitForSelector('#resultCard:not(.hidden)', { timeout: 120000 });
 }
@@ -191,8 +215,8 @@ test('happy path: loudness + (fixture) transcript → ranked clips, checks pass,
 
 test('offset start: clip times in the report map back to the real video position', async () => {
   const ctx = await browser.newContext();
-  const { page } = await newPage(ctx, { recognizer: 'empty' });
-  await runIt(page, src, { startSec: 50, lenSec: 90, minLen: 10, maxLen: 40, numClips: 2 });
+  const { page } = await newPage(ctx, { recognizer: 'empty', source: speechySrc });
+  await runIt(page, speechySrc, { startSec: 50, lenSec: 90, minLen: 10, maxLen: 40, numClips: 2, gate: true });
   const rows = await page.evaluate(() => window.__highlightsTest.run.clips.map((c) => [c.start, c.end]));
   const text = await page.textContent('#clips');
   assert.ok(rows.length >= 1);
@@ -203,8 +227,8 @@ test('offset start: clip times in the report map back to the real video position
 
 test('nothing recognized: loudness-only mode is used AND labelled as such', async () => {
   const ctx = await browser.newContext();
-  const { page } = await newPage(ctx, { recognizer: 'empty' });
-  await runIt(page, src, { minLen: 10, maxLen: 40 });
+  const { page } = await newPage(ctx, { recognizer: 'empty', source: speechySrc });
+  await runIt(page, speechySrc, { minLen: 10, maxLen: 40, gate: true });
   const verdict = await page.textContent('#verdict');
   const mode = await page.evaluate(() => window.__highlightsTest.run.analysis.mode);
   console.log('LOUDNESS-ONLY VERDICT:', verdict.replace(/\s+/g, ' ').slice(0, 220));
@@ -257,9 +281,11 @@ test('the real iPhone transcript (82 words, 45 s narration): no forced clip, mea
   const { page } = await newPage(ctx, { recognizer: 'report', source: reportSrc });
   await runIt(page, reportSrc, { lenSec: 45, minLen: 10, maxLen: 30, numClips: 3 });
   const verdict = (await page.textContent('#verdict')).replace(/\s+/g, ' ');
-  const r = await page.evaluate(() => { const x = window.__highlightsTest.run; return { n: x.clips.length, weak: x.weak.length, coh: x.coherent, all: x.all, words: x.words.length, check: x.check, scene: x.scene && { ran: x.scene.ran, status: x.scene.status, cuts: x.scene.cuts.length }, why: x.analysis.stats.why }; });
+  const r = await page.evaluate(() => { const x = window.__highlightsTest.run; return { n: x.clips.length, gate: x.rec.gate, weak: x.weak.length, coh: x.coherent, all: x.all, words: x.words.length, check: x.check, scene: x.scene && { ran: x.scene.ran, status: x.scene.status, cuts: x.scene.cuts.length }, why: x.analysis.stats.why }; });
   console.log('REAL-TRANSCRIPT VERDICT:', verdict.slice(0, 420), JSON.stringify(r.scene));
-  assert.equal(r.words, 82);
+  // the audio under the words is a steady tone (not speech-like), so the gate removes the recogniser's closing stock phrases ("Thank you." "Bye.") as invented-looking — the rest is intact
+  assert.equal(r.words + r.gate.stock.reduce((a, x) => a + x.text.split(/\s+/).length, 0), 82);
+  assert.ok(r.gate.stock.every((x) => /thank you|bye/i.test(x.text)), JSON.stringify(r.gate.stock));
   assert.equal(r.n, 0, 'no strong highlight: a flat, loud narration with intro and sign-off is not a highlight');
   assert.match(verdict, /^No strong highlights/);
   assert.ok(Array.isArray(r.why) && r.why.length >= 2 && r.why.every((x) => x.length > 20), 'measured reasons are given');
@@ -381,6 +407,71 @@ test('video without an audio track gives a clear error', async () => {
   assert.match(verdict, /NOT FINISHED/);
   assert.match(verdict, /no audio track/i);
   await ctx.close();
+});
+
+/* ---------- sound check + speech gate on the page (SYNTHETIC audio; stand-in recogniser that behaves like Whisper does on non-speech) ---------- */
+const asrCalls = (page) => page.evaluate(() => window.__asrCalls || 0);
+const small = { startSec: 0, lenSec: 30, minLen: 5, maxLen: 20, gate: true };
+test('silent video: the sound check says silence (high confidence, measured), speech recognition is NOT run, nothing is invented, no loudness-only guesses', async () => {
+  const ctx = await browser.newContext(); const { page, errors } = await newPage(ctx, { recognizer: 'hallucinate', source: silentSrc });
+  await runIt(page, silentSrc, small);
+  assert.equal(await asrCalls(page), 0, 'the recogniser was never called');
+  const r = await page.evaluate(() => { const x = window.__highlightsTest.run; return { mode: x.analysis.mode, n: x.clips.length, all: x.all.length, words: x.words.length, sound: x.rec.sound, asr: x.rec.asr || null, skipped: x.rec.asrSkipped || null }; });
+  assert.equal(r.sound.overall, 'silence'); assert.equal(r.sound.confidence, 'high'); assert.equal(r.sound.decision.runAsr, false);
+  assert.equal(r.mode, 'no-speech'); assert.equal(r.n, 0); assert.equal(r.all, 0); assert.equal(r.words, 0); assert.ok(r.skipped && r.asr === null);
+  const verdict = await page.textContent('#verdict');
+  assert.match(verdict, /^No strong highlights found/); assert.match(verdict, /silence — high confidence \(measured level\)/); assert.match(verdict, /skipped/i);
+  assert.match(await page.textContent('#s_asr'), /skipped/i); assert.match(await page.textContent('#s_model'), /skipped/i);
+  assert.equal(await page.locator('#clips .clip').count(), 0);
+  const rep = await page.inputValue('#report'); assert.match(rep, /SOUND CHECK: silence · high confidence/); assert.match(rep, /SPEECH RECOGNITION: SKIPPED/);
+  assert.deepEqual(errors, []); await ctx.close();
+});
+test('ambient video with no speech and no music (footsteps + wind, like the bear clip): classified ambient, recognition skipped, "[MUSIC PLAYING]" can never appear', async () => {
+  const ctx = await browser.newContext(); const { page, errors } = await newPage(ctx, { recognizer: 'hallucinate', source: ambientSrc });
+  await runIt(page, ambientSrc, small);
+  assert.equal(await asrCalls(page), 0);
+  const r = await page.evaluate(() => { const x = window.__highlightsTest.run; return { mode: x.analysis.mode, words: x.words.length, sound: x.rec.sound, report: window.__highlightsTest.report ? window.__highlightsTest.report() : null }; });
+  assert.equal(r.sound.overall, 'ambient'); assert.notEqual(r.sound.confidence, 'high'); assert.equal(r.mode, 'no-speech'); assert.equal(r.words, 0);
+  const verdict = await page.textContent('#verdict'); assert.match(verdict, /ambient noise/); assert.ok(!/MUSIC PLAYING/i.test(verdict + await page.textContent('#clips')));
+  assert.deepEqual(errors, []); await ctx.close();
+});
+test('forcing recognition on an ambient video: the recogniser runs, its split "[MUSIC PLAYING]" and "Thank you." are removed, the claim is reported as UNVERIFIED, the audio still says ambient', async () => {
+  const ctx = await browser.newContext(); const { page, errors } = await newPage(ctx, { recognizer: 'hallucinate', source: ambientSrc });
+  await runIt(page, ambientSrc, Object.assign({}, small, { gate: false }));          // gate:false → "Always run speech recognition" is ticked
+  assert.equal(await asrCalls(page), 1);
+  const r = await page.evaluate(() => { const x = window.__highlightsTest.run; return { mode: x.analysis.mode, words: x.words.length, gate: x.rec.gate, sound: x.rec.sound }; });
+  assert.equal(r.words, 0, 'no word survives'); assert.equal(r.gate.claims.musicTags, 1); assert.equal(r.gate.tags.length, 1); assert.equal(r.gate.stock.length, 1);
+  assert.equal(r.sound.overall, 'ambient'); assert.equal(r.mode, 'no-speech');
+  const text = await page.inputValue('#report');
+  assert.match(text, /RECOGNISER CLAIMED MUSIC 1× — UNVERIFIED/); assert.match(text, /SOUND CHECK: ambient/); assert.match(text, /forced on by the user/); assert.match(text, /SPEECH GATE: 4 recognised chunk\(s\) → 0 kept/);
+  const verdict = await page.textContent('#verdict'); assert.match(verdict, /sound tag/i); assert.match(verdict, /not evidence/i);
+  assert.deepEqual(errors, []); await ctx.close();
+});
+test('music-only video: sound check says music (from the AUDIO, not from the tag), recogniser runs, its tag is removed and reported as unverified', async () => {
+  const ctx = await browser.newContext(); const { page, errors } = await newPage(ctx, { recognizer: 'hallucinate', source: musicSrc });
+  await runIt(page, musicSrc, small);
+  assert.equal(await asrCalls(page), 1, 'music may hold singing or speech, so recognition still runs');
+  const r = await page.evaluate(() => { const x = window.__highlightsTest.run; return { words: x.words.length, sound: x.rec.sound, gate: x.rec.gate }; });
+  assert.equal(r.sound.overall, 'music'); assert.equal(r.words, 0); assert.equal(r.gate.claims.musicTags, 1);
+  const verdict = await page.textContent('#verdict'); assert.match(verdict, /music/i); assert.ok(!/ \[MUSIC/.test(verdict));
+  assert.deepEqual(errors, []); await ctx.close();
+});
+test('the SAME tag over a speech-like video makes no difference to what the sound check says: it reports speech from the audio', async () => {
+  const ctx = await browser.newContext(); const { page, errors } = await newPage(ctx, { recognizer: 'hallucinate', source: talkSrc });
+  await runIt(page, talkSrc, small);
+  assert.equal(await asrCalls(page), 1);
+  const r = await page.evaluate(() => { const x = window.__highlightsTest.run; return { sound: x.rec.sound, gate: x.rec.gate }; });
+  assert.ok(['speech', 'mixed'].includes(r.sound.overall), r.sound.overall); assert.equal(r.sound.decision.runAsr, true);
+  assert.equal(r.gate.stock.length, 0, '"Thank you." over speech-like sound is kept');
+  assert.deepEqual(errors, []); await ctx.close();
+});
+test('speech-like video, recogniser returning real words: not skipped, normal transcript analysis (the speech path is unchanged)', async () => {
+  const ctx = await browser.newContext(); const { page, errors } = await newPage(ctx, { recognizer: 'short', source: talkSrc });
+  await runIt(page, talkSrc, small);
+  assert.equal(await asrCalls(page), 1);
+  const r = await page.evaluate(() => { const x = window.__highlightsTest.run; return { mode: x.analysis.mode, words: x.words.length, decision: x.rec.sound.decision }; });
+  assert.equal(r.mode, 'transcript'); assert.ok(r.words >= 10); assert.equal(r.decision.runAsr, true);
+  assert.deepEqual(errors, []); await ctx.close();
 });
 
 test.after(async () => { await browser.close(); server.close(); });
