@@ -65,6 +65,7 @@ const silentSrc = avWith('silentwav', SYN.digitalSilence(22), 22);
 import { planChunks } from '../asr-chunks.js';
 import { loudnessFromPcm } from '../loudness.js';
 import * as SYN from './synth.mjs';
+import { standInLabels } from './yamnet-fakes.mjs';
 const rawPcm = execFileSync('ffmpeg', ['-v', 'error', '-ss', '0', '-i', src, '-t', '150', '-map', '0:a:0', '-vn', '-ac', '1', '-ar', '16000', '-f', 'f32le', '-'], { maxBuffer: 1 << 28 });
 const PCM = new Float32Array(rawPcm.buffer.slice(rawPcm.byteOffset, rawPcm.byteOffset + rawPcm.byteLength - (rawPcm.byteLength % 4)));
 const PLAN = planChunks(loudnessFromPcm(PCM, 16000, 0.25), PCM.length / 16000);
@@ -94,7 +95,7 @@ const FIXTURE = [
   [140, 'okay that is all for now, see you in the next one.']
 ].flatMap(([s, t]) => W(t, s));
 
-async function newPage(ctx, { recognizer, source }) {
+async function newPage(ctx, { recognizer, source, yamnet = null }) {
   const srcFile = source || src;
   const page = await ctx.newPage();
   const wd = mkdtempSync(join(work, 'wd-'));
@@ -108,7 +109,7 @@ async function newPage(ctx, { recognizer, source }) {
   }));
   await page.exposeFunction('__nWrite', (name, b64) => { const f = join(wd, name.replace(/^\//, '')); mkdirSync(dirname(f), { recursive: true }); writeFileSync(f, Buffer.from(b64, 'base64')); });
   await page.exposeFunction('__nRead', (name) => readFileSync(join(wd, name.replace(/^\//, ''))).toString('base64'));
-  await page.addInitScript(({ useRecognizer, fixture, planFps, planStarts }) => {
+  await page.addInitScript(({ useRecognizer, fixture, planFps, planStarts, yam, yamLabels }) => {
     window.__events = [];
     const b64 = (u8) => { let s = ''; for (let i = 0; i < u8.length; i += 8192) s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192)); return btoa(s); };
     const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
@@ -158,8 +159,22 @@ async function newPage(ctx, { recognizer, source }) {
     if (useRecognizer === 'empty') window.__CLIPGEN_TEST__.recognize = async () => ({ text: '', chunks: [] });
     // what Whisper does on audio with no speech: the music tag split over two word chunks (the reported case) and a stock phrase
     if (useRecognizer === 'hallucinate') window.__CLIPGEN_TEST__.recognize = async () => ({ text: '[MUSIC PLAYING] Thank you.', chunks: [{ text: ' [MUSIC', timestamp: [0, 1.2] }, { text: ' PLAYING]', timestamp: [1.2, 2.4] }, { text: ' Thank', timestamp: [5, 5.4] }, { text: ' you.', timestamp: [5.4, 6] }] });
-    { const f = window.__CLIPGEN_TEST__.recognize; if (f) window.__CLIPGEN_TEST__.recognize = async (...a) => { window.__asrCalls = (window.__asrCalls || 0) + 1; return f(...a); }; }
-  }, { useRecognizer: recognizer, fixture: recognizer === 'report' ? REAL_WORDS : FIXTURE, planFps: PLAN_FPS, planStarts: PLAN.map((p) => p.s) });
+    { const f = window.__CLIPGEN_TEST__.recognize; if (f) window.__CLIPGEN_TEST__.recognize = async (...a) => { window.__asrCalls = (window.__asrCalls || 0) + 1; window.__events.push('asr'); return f(...a); }; }
+    // STAND-IN sound model (not YAMNet): returns scripted class scores so the page's consent / gate / release logic can be tested
+    if (yam) {
+      const idx = (n) => yamLabels.indexOf(n); let stored = !!window.__YAM_STORED;
+      const scenes = { speech: () => ({ Speech: 0.9 }), animal: () => ({ Growling: 0.7, 'Wild animals': 0.5, Wind: 0.6 }), blip: (i) => (i < 3 ? { Speech: 0.9 } : {}) };
+      window.__CLIPGEN_TEST__.yamnetStored = async () => stored;
+      window.__CLIPGEN_TEST__.yamnetClear = async () => { stored = false; window.__events.push('yamnet-clear'); };
+      window.__CLIPGEN_TEST__.yamnet = { load: async (o) => {
+        window.__events.push('yamnet-load:' + (o.consent === true ? 'consent' : 'NO-CONSENT'));
+        if (yam === 'fail') { const e = new Error('Could not download the sound model: network down'); e.code = 'network'; throw e; }
+        o.onStatus('Downloading the sound model (one time, ≈7.5 MB) …'); o.onProgress({ phase: 'model', loadedMB: 3.75, totalMB: 7.15 }); o.onProgress({ phase: 'model', loadedMB: 7.15, totalMB: 7.15 }); stored = true;
+        return { labels: yamLabels, info: { source: 'STAND-IN (tests)', fromCache: false, cached: true, downloadedMB: 7.15, ort: 'stand-in', inputName: 'patches', outputName: 'scores', ms: { total: 5 } },
+          scores: async (patches, n) => { const C = yamLabels.length, out = new Float32Array(n * C); for (let i = 0; i < n; i++) for (const [k, v] of Object.entries(scenes[yam](i))) out[i * C + idx(k)] = v; return out; },
+          dispose: async () => { window.__events.push('yamnet-dispose'); } }; } };
+    }
+  }, { useRecognizer: recognizer, fixture: recognizer === 'report' ? REAL_WORDS : FIXTURE, planFps: PLAN_FPS, planStarts: PLAN.map((p) => p.s), yam: yamnet, yamLabels: standInLabels() });
   await page.goto(base + 'index.html');
   return { page, errors };
 }
@@ -208,7 +223,7 @@ test('happy path: loudness + (fixture) transcript → ranked clips, checks pass,
   const claimed = run.reasons.flat().filter((x) => /scene cut/i.test(x));
   if (!run.scene.cuts.length) assert.equal(claimed.length, 0, 'no cuts found, so no clip may claim any');
   assert.match(report, /STRONG CLIP #1 /);
-  assert.match(report, /TRANSCRIPT: so today we are going/);
+  assert.match(report, /TRANSCRIPT[^\n]*: so today we are going/); assert.match(report, /RAW RECOGNISER OUTPUT \(NOT TRUSTED/);
   assert.deepEqual(errors, []);
   await ctx.close();
 });
@@ -310,7 +325,7 @@ test('the real iPhone transcript (82 words, 45 s narration): no forced clip, mea
   assert.match(rep, /WHY NO STRONG HIGHLIGHT: /); assert.match(rep, /COHERENT SEGMENT \((low|medium) confidence\) #1 /); assert.match(rep, /COHERENT SEGMENTS \(fallback, not highlights\)/); assert.match(rep, /EVIDENCE: \{/); assert.match(rep, /SCENE DETECTION: ran: \d+ pictures/);
   assert.match(rep, /not provided by this recognizer \(none is invented\)/);
   for (const c of r.all) assert.ok(rep.includes('FULL TEXT: “' + c.transcript + '”'));
-  assert.match(rep, /TRANSCRIPT: Today I am going to start this chapter/);
+  assert.match(rep, /TRANSCRIPT[^\n]*: Today I am going to start this chapter/); assert.match(rep, /RAW RECOGNISER OUTPUT \(NOT TRUSTED/);
   await ctx.close();
 });
 
@@ -447,13 +462,22 @@ test('forcing recognition on an ambient video: the recogniser runs, its split "[
   const verdict = await page.textContent('#verdict'); assert.match(verdict, /sound tag/i); assert.match(verdict, /not evidence/i);
   assert.deepEqual(errors, []); await ctx.close();
 });
-test('music-only video: sound check says music (from the AUDIO, not from the tag), recogniser runs, its tag is removed and reported as unverified', async () => {
+test('music-only video: sound check says music (from the AUDIO, not from the tag); speech recognition is NOT run by default, so no tag can appear', async () => {
   const ctx = await browser.newContext(); const { page, errors } = await newPage(ctx, { recognizer: 'hallucinate', source: musicSrc });
   await runIt(page, musicSrc, small);
-  assert.equal(await asrCalls(page), 1, 'music may hold singing or speech, so recognition still runs');
-  const r = await page.evaluate(() => { const x = window.__highlightsTest.run; return { words: x.words.length, sound: x.rec.sound, gate: x.rec.gate }; });
-  assert.equal(r.sound.overall, 'music'); assert.equal(r.words, 0); assert.equal(r.gate.claims.musicTags, 1);
+  assert.equal(await asrCalls(page), 0, 'music is not speech: recognition is skipped by default');
+  const r = await page.evaluate(() => { const x = window.__highlightsTest.run; return { words: x.words.length, sound: x.rec.sound, mode: x.analysis.mode }; });
+  assert.equal(r.sound.overall, 'music'); assert.equal(r.sound.decision.runAsr, false); assert.equal(r.words, 0); assert.equal(r.mode, 'no-speech');
   const verdict = await page.textContent('#verdict'); assert.match(verdict, /music/i); assert.ok(!/ \[MUSIC/.test(verdict));
+  assert.deepEqual(errors, []); await ctx.close();
+});
+test('music-only video with "Always run speech recognition" ticked: it runs, its [MUSIC PLAYING] tag is removed and reported as an UNVERIFIED claim, raw output stays separate', async () => {
+  const ctx = await browser.newContext(); const { page, errors } = await newPage(ctx, { recognizer: 'hallucinate', source: musicSrc });
+  await runIt(page, musicSrc, Object.assign({}, small, { gate: false }));
+  assert.equal(await asrCalls(page), 1, 'forced');
+  const r = await page.evaluate(() => { const x = window.__highlightsTest.run; return { words: x.words.length, sound: x.rec.sound, gate: x.rec.gate, raw: x.rec.raw }; });
+  assert.equal(r.sound.overall, 'music'); assert.equal(r.words, 0); assert.equal(r.gate.claims.musicTags, 1); assert.ok(/MUSIC/i.test(r.raw.text), 'the raw recogniser text is kept for the report');
+  const rep = await page.inputValue('#report'); assert.match(rep, /RAW RECOGNISER OUTPUT \(NOT TRUSTED[^\n]*MUSIC/i); assert.match(rep, /TRUSTED TRANSCRIPT: none/); assert.match(rep, /RECOGNISER CLAIMED MUSIC 1× — UNVERIFIED/);
   assert.deepEqual(errors, []); await ctx.close();
 });
 test('the SAME tag over a speech-like video makes no difference to what the sound check says: it reports speech from the audio', async () => {
@@ -471,6 +495,88 @@ test('speech-like video, recogniser returning real words: not skipped, normal tr
   assert.equal(await asrCalls(page), 1);
   const r = await page.evaluate(() => { const x = window.__highlightsTest.run; return { mode: x.analysis.mode, words: x.words.length, decision: x.rec.sound.decision }; });
   assert.equal(r.mode, 'transcript'); assert.ok(r.words >= 10); assert.equal(r.decision.runAsr, true);
+  assert.deepEqual(errors, []); await ctx.close();
+});
+
+/* ---- sound model (YAMNet) flow: consent, gate, release, failure, override. The model is a STAND-IN that returns scripted scores; this tests the page, not YAMNet. ---- */
+const events = (page) => page.evaluate(() => window.__events.slice());
+const dialogs = new WeakMap();
+const runWith = async (page, file, { yamnet = false, force = false, answer = true } = {}) => {
+  const seen = []; dialogs.set(page, seen); page.removeAllListeners('dialog'); page.on('dialog', async (d) => { seen.push(d.message()); if (answer) await d.accept(); else await d.dismiss(); });
+  if (yamnet) await page.check('#useYamnet');
+  await runIt(page, file, Object.assign({}, small, { gate: !force }));
+};
+test('sound model: NOT ticked → the model is never requested (no download), the simple check decides, the report says so', async () => {
+  const ctx = await browser.newContext(); const { page, errors } = await newPage(ctx, { recognizer: 'hallucinate', source: ambientSrc, yamnet: 'speech' });
+  await runWith(page, ambientSrc);
+  assert.ok(!(await events(page)).some((e) => e.startsWith('yamnet-load')), 'no download without consent'); assert.equal(await asrCalls(page), 0);
+  assert.match(await page.inputValue('#report'), /SOUND MODEL: NOT USED — you have not allowed the one-time download/); assert.match(await page.textContent('#yamnetNote'), /one-time download, about 17\.5 MB in total.*≈ 7\.5 MB.*≈ 10 MB/i);
+  assert.deepEqual(errors, []); await ctx.close();
+});
+test('sound model ticked + model hears credible speech → loaded with consent, released BEFORE speech recognition starts, recognition runs, report shows the model evidence', async () => {
+  const ctx = await browser.newContext(); const { page, errors } = await newPage(ctx, { recognizer: 'short', source: talkSrc, yamnet: 'speech' });
+  await runWith(page, talkSrc, { yamnet: true });
+  const ev = await events(page); assert.ok(ev.includes('yamnet-load:consent')); assert.ok(ev.indexOf('yamnet-dispose') > ev.indexOf('yamnet-load:consent') && ev.indexOf('yamnet-dispose') < ev.indexOf('asr'), 'order: ' + ev.join(','));
+  assert.equal(await asrCalls(page), 1);
+  const rep = await page.inputValue('#report'); assert.match(rep, /SOUND MODEL: YAMNet used · downloaded 7.15 MB/); assert.match(rep, /released afterwards: yes/); assert.match(rep, /SPEECH EVIDENCE: verdict credible \(yamnet\) · CREDIBLE speech \d+(\.\d)? s/); assert.match(rep, /TRUSTED TRANSCRIPT \(after the gate/);
+  const r = await page.evaluate(() => window.__highlightsTest.run.rec.sound); assert.equal(r.overall, 'speech'); assert.match(r.method, /yamnet/);
+  assert.ok(await page.evaluate(() => localStorage.getItem('clipgen-yamnet-consent') === '1'), 'consent remembered in this browser');
+  const dlg = dialogs.get(page); assert.equal(dlg.length, 1, 'asked exactly once, before downloading'); assert.match(dlg[0], /about 17\.5 MB in total/); assert.match(dlg[0], /sound model \(YAMNet\): about 7\.5 MB/); assert.match(dlg[0], /ONNX Runtime\): about 10 MB/); assert.match(dlg[0], /never uploaded/);
+  assert.deepEqual(errors, []); await ctx.close();
+});
+test('sound model: tapping Cancel on the download question → NOTHING is downloaded, the box is un-ticked, consent is not remembered, the page continues with the simple check', async () => {
+  const ctx = await browser.newContext(); const { page, errors } = await newPage(ctx, { recognizer: 'hallucinate', source: ambientSrc, yamnet: 'speech' });
+  await runWith(page, ambientSrc, { yamnet: true, answer: false });
+  assert.equal(dialogs.get(page).length, 1); assert.ok(!(await events(page)).some((e) => e.startsWith('yamnet-load')), 'no download after Cancel');
+  assert.ok(!(await page.isChecked('#useYamnet'))); assert.ok(await page.evaluate(() => localStorage.getItem('clipgen-yamnet-consent') === null));
+  assert.match(await page.inputValue('#report'), /SOUND MODEL: NOT USED/); assert.equal(await asrCalls(page), 0);
+  assert.deepEqual(errors, []); await ctx.close();
+});
+test('sound model already stored → no question, no download prompt (nothing new to ask)', async () => {
+  const ctx = await browser.newContext(); await ctx.addInitScript(() => { window.__YAM_STORED = true; }); const { page, errors } = await newPage(ctx, { recognizer: 'short', source: talkSrc, yamnet: 'speech' });
+  await runWith(page, talkSrc, { yamnet: true }); assert.equal(dialogs.get(page).length, 0); assert.ok((await events(page)).includes('yamnet-load:consent'));
+  assert.deepEqual(errors, []); await ctx.close();
+});
+test('sound model hears ANIMAL + wind only → speech recognition SKIPPED, animal sounds reported separately from speech, no transcript, no-speech result', async () => {
+  const ctx = await browser.newContext(); const { page, errors } = await newPage(ctx, { recognizer: 'hallucinate', source: talkSrc, yamnet: 'animal' });
+  await runWith(page, talkSrc, { yamnet: true });                   // the signal check alone would call this audio speech-like; the sound model overrides
+  assert.equal(await asrCalls(page), 0, 'not run'); const rep = await page.inputValue('#report');
+  assert.match(rep, /SPEECH RECOGNITION: SKIPPED/); assert.match(rep, /OTHER SOUNDS \(YAMNet, reported separately, never used as speech evidence\): animal sounds: .*Growling/); assert.match(rep, /CREDIBLE speech 0 s/);
+  const r = await page.evaluate(() => { const x = window.__highlightsTest.run; return { mode: x.analysis.mode, words: x.words.length, overall: x.rec.sound.overall, groups: x.rec.sound.groups }; });
+  assert.equal(r.mode, 'no-speech'); assert.equal(r.words, 0); assert.equal(r.overall, 'ambient'); assert.ok(r.groups.animal.top.some((t) => t.label === 'Growling'));
+  assert.ok(!/MUSIC PLAYING|Thank you/.test(await page.textContent('#clips')));
+  assert.deepEqual(errors, []); await ctx.close();
+});
+test('sound model gives only a short blip of speech → "uncertain": skipped by default; with "Always run speech recognition" it runs and the transcript is labelled UNVERIFIED', async () => {
+  let ctx = await browser.newContext(); let { page, errors } = await newPage(ctx, { recognizer: 'short', source: talkSrc, yamnet: 'blip' });
+  await runWith(page, talkSrc, { yamnet: true }); assert.equal(await asrCalls(page), 0);
+  assert.equal(await page.evaluate(() => window.__highlightsTest.run.rec.sound.speech.verdict), 'uncertain'); assert.match(await page.inputValue('#report'), /SPEECH RECOGNITION: SKIPPED · Speech is not clearly present/);
+  assert.deepEqual(errors, []); await ctx.close();
+  ({ page, errors, ctx } = await (async () => { const c = await browser.newContext(); const r = await newPage(c, { recognizer: 'short', source: talkSrc, yamnet: 'blip' }); return Object.assign(r, { ctx: c }); })());
+  await runWith(page, talkSrc, { yamnet: true, force: true }); assert.equal(await asrCalls(page), 1, 'forced');
+  const rep = await page.inputValue('#report'); assert.match(rep, /UNVERIFIED TRANSCRIPT \(speech recognition was forced over audio the sound check did not find credible speech/); assert.match(rep, /forced on by the user/);
+  assert.deepEqual(errors, []); await ctx.close();
+});
+test('sound model download FAILS → clear message in the step and report, the simple check decides (speech-like audio still processed, noise still skipped), page keeps working', async () => {
+  let ctx = await browser.newContext(); let { page, errors } = await newPage(ctx, { recognizer: 'short', source: talkSrc, yamnet: 'fail' });
+  await runWith(page, talkSrc, { yamnet: true });
+  assert.match(await page.textContent('#s_sound'), /could not be used \(network\)/); assert.match(await page.textContent('#s_sound'), /retry the download/);
+  const rep = await page.inputValue('#report'); assert.match(rep, /SOUND MODEL: REQUESTED BUT FAILED \(network\)/);
+  assert.equal(await page.evaluate(() => window.__highlightsTest.run.rec.sound.method), 'dsp-v2'); assert.ok(await page.locator('#verdict').count() === 1);
+  assert.deepEqual(errors, []); await ctx.close();
+  ({ page, errors, ctx } = await (async () => { const c = await browser.newContext(); const r = await newPage(c, { recognizer: 'hallucinate', source: ambientSrc, yamnet: 'fail' }); return Object.assign(r, { ctx: c }); })());
+  await runWith(page, ambientSrc, { yamnet: true }); assert.equal(await asrCalls(page), 0); assert.deepEqual(errors, []); await ctx.close();
+});
+test('sound model: stored state is shown, "Remove the stored sound model" clears it, and consent is remembered across a reload', async () => {
+  const ctx = await browser.newContext(); const { page, errors } = await newPage(ctx, { recognizer: 'short', source: talkSrc, yamnet: 'speech' });
+  assert.match(await page.textContent('#yamnetState'), /not downloaded/); assert.ok(await page.locator('#btnYamnetClear').evaluate((e) => e.classList.contains('hidden')));
+  await runWith(page, talkSrc, { yamnet: true });
+  assert.match(await page.textContent('#yamnetState'), /stored in this browser/); assert.ok(!(await page.locator('#btnYamnetClear').evaluate((e) => e.classList.contains('hidden'))));
+  await page.click('#btnYamnetClear'); await page.waitForFunction(() => /not downloaded/.test(document.querySelector('#yamnetState').textContent));
+  assert.ok((await events(page)).includes('yamnet-clear')); assert.ok(await page.locator('#btnYamnetClear').evaluate((e) => e.classList.contains('hidden')));
+  assert.ok(await page.evaluate(() => localStorage.getItem('clipgen-yamnet-consent') === null), 'removing the model also removes the remembered consent'); assert.ok(!(await page.isChecked('#useYamnet')));
+  await page.reload(); assert.ok(!(await page.isChecked('#useYamnet')), 'nothing stored → nothing is ticked after a reload, so nothing can download');
+  assert.match(await page.textContent('#yamnetState'), /≈7\.5 MB \+ engine ≈10 MB = ≈17\.5 MB/);
   assert.deepEqual(errors, []); await ctx.close();
 });
 

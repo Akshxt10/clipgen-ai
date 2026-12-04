@@ -21,10 +21,14 @@ import { sampleVideo, summarize } from './scenes.js';
 import { checkClips } from './checks.js';
 import { classifyAudio, decideAsr, soundLine } from './audio-class.js';
 import { filterTranscript, noSpeechResult } from './speech-gate.js';
+import { loadYamnet, isStored as yamnetStored, clearStored as yamnetClear, YAMNET } from './yamnet.js';
+import { logMel, patchCount, patchBatch } from './yamnet-frontend.js';
+import { analyseScores, mergeSound, groupLine } from './sound-evidence.js';
 import { planChunks, checkpointKey, transcribeChunked } from './asr-chunks.js';
 import { clipWindow, buildClipCaptions, exportArgs, parseProbe, judgeOutput, progressFromLog, safeFileName, runExportQueue, captionVisibility, BAND, VF_BASE, OUT_W, OUT_H } from './export.js';
 
-const VERSION = 'highlights-v4';
+const VERSION = 'highlights-v5';
+const CONSENT_KEY = 'clipgen-yamnet-consent';
 const FLAG_KEY = 'clipgen-highlights-run';
 const CKPT_KEY = 'clipgen-highlights-ckpt';
 const RATE = 16000;
@@ -37,7 +41,7 @@ const STEPS = [
   ['source', 'Open your video', 2],
   ['audio', 'Extract the audio', 6],
   ['loud', 'Measure loudness', 2],
-  ['sound', 'Check what the sound is', 2],
+  ['sound', 'Check what the sound is', 6],
   ['scenes', 'Look for scene changes', 5],
   ['model', 'Load the speech model', 22],
   ['asr', 'Recognize your speech', 40],
@@ -221,14 +225,53 @@ async function stepLoud() {
   addLog('[highlights] video engine released before speech recognition');
   return { note: v.length + ' windows · ' + run.rec.loudness.minDb + ' to ' + run.rec.loudness.maxDb + ' dB\nvideo engine released to free memory' };
 }
-/* Sound check (audio-class.js): silence / ambient / music / speech, with the measured evidence. Decides whether speech recognition runs at all. */
+/* Sound check. Always: the plain signal measurements (audio-class.js). If you allowed the one-time download: YAMNet too (yamnet*.js, sound-evidence.js).
+   The result decides whether speech recognition runs at all (decideAsr): only CREDIBLE speech starts it, doubt skips it, and the
+   "Always run speech recognition" box overrides. The sound model is loaded here, used, and released BEFORE the speech model loads. */
 async function stepSound() {
-  run.sound = classifyAudio(run.pcm, RATE);
-  const d = run.soundDecision = decideAsr(run.sound, { force: !!run.opts.forceAsr });
-  const k = run.sound;
-  run.rec.sound = { method: k.method, overall: k.overall, confidence: k.confidence, confidenceValue: k.confidenceValue, shares: k.shares, speechSeconds: k.speechSeconds, speechLikeSeconds: k.speechLikeSeconds, maxSpeechScore: k.maxSpeechScore, features: k.features, evidence: k.evidence, caveat: k.caveat, decision: d };
+  const o = run.opts, T = window.__CLIPGEN_TEST__ || {};
+  run.dsp = classifyAudio(run.pcm, RATE);
+  let sound = run.dsp;
+  run.rec.soundModel = { requested: !!o.useYamnet, used: false };
+  if (o.useYamnet) {
+    let model = null;
+    try {
+      run.label = 'Loading the sound model …';
+      const loader = T.yamnet && T.yamnet.load ? T.yamnet.load : loadYamnet;
+      model = await loader({
+        consent: true, isCancelled: () => run.cancelled,
+        onStatus: (t) => { if (run.current === 'sound') run.label = t; addLog('[sound-model] ' + t); },
+        onProgress: (p) => { if (run.current !== 'sound') return; run.label = 'Downloading the sound model … ' + p.loadedMB.toFixed(1) + (p.totalMB ? ' / ' + p.totalMB.toFixed(1) : '') + ' MB'; if (p.totalMB) run.frac = clamp(p.loadedMB / p.totalMB, 0, 0.98) * 0.7; }
+      });
+      run.label = 'Listening to the sound …';
+      const { mel, frames } = logMel(run.pcm), n = patchCount(frames);
+      if (!n) throw new Error('the audio is shorter than one 0.96 s sound-model window');
+      const C = model.labels.length, scores = new Float32Array(n * C);
+      for (let a = 0; a < n; a += 64) {                                  // 64 patches (≈1.5 MB) at a time: the full set is never built
+        const b = Math.min(64, n - a);
+        scores.set(await model.scores(patchBatch(mel, frames, a, b), b, { isCancelled: () => run.cancelled }), a * C);
+        run.frac = 0.7 + 0.3 * ((a + b) / n);
+      }
+      const ev = analyseScores({ scores, n, labels: model.labels, duration: run.dur });
+      sound = mergeSound(run.dsp, ev);
+      run.rec.soundModel = { requested: true, used: true, info: model.info, patches: n, groupCounts: ev.groupCounts, labelProblems: ev.labelProblems };
+    } catch (e) {
+      if (run.cancelled) throw e;
+      run.rec.soundModel = { requested: true, used: false, failure: { code: e && e.code ? e.code : 'error', message: msg(e) } };
+      addLog('[sound-model] FAILED: ' + msg(e));
+    } finally {
+      if (model) { try { await model.dispose(); } catch (_) { /* ignore */ } run.rec.soundModel.released = true; }
+      await memSnap('after-sound-model');
+    }
+  }
+  run.sound = sound;
+  const d = run.soundDecision = decideAsr(sound, { force: !!o.forceAsr });
+  const k = sound, sm = run.rec.soundModel;
+  run.rec.sound = { method: k.method, overall: k.overall, confidence: k.confidence, confidenceValue: k.confidenceValue, shares: k.shares, speechSeconds: k.speechSeconds, speechLikeSeconds: k.speechLikeSeconds, maxSpeechScore: k.maxSpeechScore, features: k.features, evidence: k.evidence, caveat: k.caveat, decision: d, speech: k.speech, groups: k.groups || null, dsp: k.dsp || { method: k.method, overall: k.overall, speech: k.speech } };
   addLog('[sound] ' + k.overall + ' (' + k.confidence + ') · ' + d.reason);
-  return { status: d.runAsr ? 'ok' : 'warn', note: soundLine(k, d) };
+  const modelNote = !o.useYamnet ? '\nSound model not used (you have not allowed the one-time download), so the simple built-in check decided.'
+    : sm.used ? '' : '\n! The sound model could not be used (' + (sm.failure && sm.failure.code) + '): ' + (sm.failure && sm.failure.message.split('\n')[0]) + '\nThe simple built-in check decided instead. Tap Find highlights again to retry the download.';
+  return { status: d.runAsr && (o.useYamnet ? sm.used : true) ? 'ok' : 'warn', note: soundLine(k, d) + modelNote };
 }
 async function stepModel() {
   if (run.soundDecision && !run.soundDecision.runAsr) return { status: 'warn', note: 'skipped — not needed: ' + run.soundDecision.reason };
@@ -286,6 +329,9 @@ async function stepAsr() {
   const gate = run.gate = filterTranscript(r.chunks, run.sound);
   run.rec.gate = { before: gate.before, after: gate.after, tags: gate.removed.tags, stock: gate.removed.stock, claims: gate.claims, lines: gate.lines };
   gate.lines.forEach((l) => addLog('[gate] ' + l));
+  // raw recogniser output is kept for the report, apart from the transcript that is trusted and used for scoring
+  const forcedOver = !!(run.soundDecision && run.soundDecision.forced && run.sound && run.sound.speech && run.sound.speech.verdict !== 'credible');
+  run.rec.raw = { chunks: (r.chunks || []).length, text: (r.chunks || []).map((c) => String((c && c.text) || '').trim()).join(' ').replace(/\s+/g, ' ').slice(0, 1500), trust: forcedOver ? 'forced-unverified' : 'trusted-after-gate' };
   run.words = normalizeWords(gate.chunks, run.dur);
   run.rec.asr = { timing: r.timing || 'word', ms: Math.round(r.ms), lib: (st.rec && run.rec.model && run.rec.model.lib) || null, rawChunks: (r.chunks || []).length, words: run.words.length, parts: r.parts.length, resumedParts: r.resumed, recycles: r.recycles, plan: plan.map((p) => p.s + '-' + p.e), partMs: r.parts.map((p) => Math.round(p.ms)) };
   await memSnap('after-asr');
@@ -327,7 +373,7 @@ async function stepAnalyze() {
   const cuts = run.scene && run.scene.ran ? run.scene.cuts : [];
   const visual = run.scene && run.scene.ran ? run.scene : null;     // picture activity is used only if the picture was really read
   // No speech to build on and the sound is silence / steady ambient noise: nothing is listed (a "loudness-only guess" from wind or room tone would mean nothing)
-  const noSpeech = run.words.length < 5 && run.sound && (run.sound.overall === 'silence' || run.sound.overall === 'ambient');
+  const noSpeech = run.words.length < 5 && run.sound && ((run.soundDecision && !run.soundDecision.runAsr) || run.sound.overall === 'silence' || run.sound.overall === 'ambient');
   const res = noSpeech
     ? noSpeechResult({ sound: run.sound, decision: run.soundDecision, scenes: cuts.length, gate: run.gate, asrRan: !!run.rec.asr })
     : analyzeVideo({ words: run.words, loudness: run.loud, scenes: cuts, visual, duration: run.dur, settings, asr: run.rec.model ? { model: run.rec.model.id } : null });
@@ -447,6 +493,7 @@ function showResult(ok, errMsg) {
   else { $('#clips').innerHTML = ''; $('#wave').classList.add('hidden'); $('#exportBar').classList.add('hidden'); $('#exportCheck').classList.add('hidden'); }
   const m = [];
   const row = (k, val) => m.push('<tr><td>' + esc(k) + '</td><td>' + esc(val) + '</td></tr>');
+  if (run.rec.soundModel && run.rec.soundModel.requested) row('Sound model', run.rec.soundModel.used ? 'YAMNet · ' + (run.rec.soundModel.info.fromCache ? 'stored copy' : run.rec.soundModel.info.downloadedMB + ' MB downloaded') : 'failed (' + (run.rec.soundModel.failure && run.rec.soundModel.failure.code) + ') — simple check used');
   if (run.sound) row('Sound check', run.sound.overall + ' · ' + run.sound.confidence + ' confidence' + (run.soundDecision && !run.soundDecision.runAsr ? ' · speech recognition skipped' : ''));
   if (run.rec.model) row('Speech model', run.rec.model.id + ' · ' + run.rec.model.lib);
   if (run.rec.asr) row('Recognition', run.rec.asr.words + ' words · ' + sec(run.rec.asr.ms) + ' · ' + ((run.dur * 1000) / run.rec.asr.ms).toFixed(2) + '× real-time');
@@ -472,6 +519,10 @@ function buildReport(ok, errMsg) {
     L.push('SOUND CHECK: ' + r.sound.overall + ' · ' + r.sound.confidence + ' confidence (' + r.sound.confidenceValue + ') · method ' + r.sound.method + ' · shares ' + JSON.stringify(r.sound.shares) + ' · speech seconds ' + r.sound.speechSeconds + ' (speech-like ' + r.sound.speechLikeSeconds + ', best score ' + r.sound.maxSpeechScore + ')');
     L.push('SOUND EVIDENCE: ' + r.sound.evidence.join(' ') + ' · medians ' + JSON.stringify(r.sound.features));
     L.push('SOUND CAVEAT: ' + r.sound.caveat);
+    const sm = r.soundModel || {}, sp = r.sound.speech || {};
+    L.push('SOUND MODEL: ' + (!sm.requested ? 'NOT USED — you have not allowed the one-time download (the simple built-in check decided)' : sm.used ? 'YAMNet used · ' + (sm.info.fromCache ? 'from this browser\'s stored copy' : 'downloaded ' + sm.info.downloadedMB + ' MB (stored: ' + (sm.info.cached ? 'yes' : 'no') + ')') + ' · runtime onnxruntime-web ' + sm.info.ort + ' (wasm, 1 thread) · input “' + sm.info.inputName + '” output “' + sm.info.outputName + '” · ' + sm.patches + ' windows · load ' + (sm.info.ms.total || 0) + ' ms · released afterwards: ' + (sm.released ? 'yes' : 'no') + ' · matched class names ' + JSON.stringify(sm.groupCounts) : 'REQUESTED BUT FAILED (' + (sm.failure && sm.failure.code) + '): ' + (sm.failure && sm.failure.message) + ' — the simple built-in check decided instead'));
+    L.push('SPEECH EVIDENCE: verdict ' + (sp.verdict || 'n/a') + ' (' + (sp.method || r.sound.method) + ') · CREDIBLE speech ' + (sp.credibleSeconds === undefined ? 'n/a' : sp.credibleSeconds + ' s') + (sp.runs && sp.runs.length ? ' in ' + sp.runs.map((x) => x.s + '–' + x.e + ' s').slice(0, 8).join(', ') : '') + ' · speech-LIKE by the signal check ' + (r.sound.dsp && r.sound.dsp.speechLikeSeconds !== undefined ? r.sound.dsp.speechLikeSeconds : r.sound.speechLikeSeconds) + ' s (rhythm/pitch only — not proof of speech) · ' + (sp.reason || ''));
+    if (r.sound.groups) L.push('OTHER SOUNDS (YAMNet, reported separately, never used as speech evidence): ' + ['animal', 'environment', 'movement', 'music', 'otherVoice'].map((g) => groupLine(g, r.sound.groups[g])).join(' · '));
     L.push('SPEECH RECOGNITION: ' + (r.sound.decision.runAsr ? 'ran' : 'SKIPPED') + ' · ' + r.sound.decision.reason + (run.opts.forceAsr ? ' · forced on by the user' : ''));
   }
   if (r.gate) {
@@ -482,7 +533,9 @@ function buildReport(ok, errMsg) {
   if (r.asr) L.push('ASR PARTS: ' + r.asr.parts + ' (reused ' + r.asr.resumedParts + ', engine rebuilt ' + r.asr.recycles + '×) · plan ' + r.asr.plan.join(' ') + ' · ms per part ' + r.asr.partMs.join(','));
   if (r.asrFailure) L.push('ASR FAILURE: stopped in part ' + (r.asrFailure.failedPart + 1) + ' of ' + r.asrFailure.partsTotal + ' · parts saved ' + r.asrFailure.partsDone);
   L.push('VIDEO ENGINE RELEASED BEFORE SPEECH: ' + (r.engineReleasedBeforeSpeech ? 'yes' : 'no') + ' · page in background during run: ' + (flag.hiddenCount || 0) + '× / ' + Math.round((flag.hiddenMs || 0) / 1000) + ' s');
-  if (run.words && run.words.length) L.push('TRANSCRIPT: ' + run.words.map((x) => x.w).join(' ').slice(0, 1200));
+  if (r.raw) L.push('RAW RECOGNISER OUTPUT (NOT TRUSTED — exactly what the speech model wrote, before any filtering; ' + r.raw.chunks + ' chunk(s)): “' + r.raw.text + '”');
+  if (run.words && run.words.length) L.push((r.raw && r.raw.trust === 'forced-unverified' ? 'UNVERIFIED TRANSCRIPT (speech recognition was forced over audio the sound check did not find credible speech; treat as possibly invented): ' : 'TRUSTED TRANSCRIPT (after the gate; this is what scoring used): ') + run.words.map((x) => x.w).join(' ').slice(0, 1200));
+  else if (r.raw) L.push('TRUSTED TRANSCRIPT: none — nothing the recogniser wrote survived the gate, so nothing was used for scoring.');
   if (r.analysis) L.push('ANALYSIS: mode=' + r.analysis.mode + ' strong/loudness-only=' + r.analysis.clips + ' weaker=' + r.analysis.weakClips + ' asked=' + r.analysis.asked + ' scene cuts passed to scoring=' + r.analysis.scenesPassed + ' stats=' + JSON.stringify(r.analysis.stats));
   if (r.analysis && r.analysis.stats.evidence) L.push('EVIDENCE: ' + JSON.stringify(r.analysis.stats.evidence));
   if (run.analysis && run.analysis.stats.why && run.analysis.stats.why.length) L.push('WHY NO STRONG HIGHLIGHT: ' + run.analysis.stats.why.join(' | '));
@@ -763,11 +816,20 @@ async function start() {
   const file = $('#file').files[0];
   if (!file) return;
   const num = (id, d, a, b) => { const v = Number($('#' + id).value); return Number.isFinite(v) ? clamp(v, a, b) : d; };
+  // The sound model is downloaded ONLY after an explicit yes, with the sizes shown, and only when it is not already stored.
+  let useYamnet = !!($('#useYamnet') && $('#useYamnet').checked);
+  if (useYamnet) {
+    let stored = false; try { stored = await ((window.__CLIPGEN_TEST__ && window.__CLIPGEN_TEST__.yamnetStored) ? window.__CLIPGEN_TEST__.yamnetStored() : yamnetStored()); } catch (_) { stored = false; }
+    if (!stored && !window.confirm('Download the sound model now?\n\nOne time, about ' + YAMNET.approxTotalMB + ' MB in total:\n• sound model (YAMNet): about ' + YAMNET.approxModelMB + ' MB\n• engine that runs it (ONNX Runtime): about ' + YAMNET.approxRuntimeMB + ' MB, size not measured\n\nIt stays on this phone; your video and audio are never uploaded. Choose Cancel to continue without it (the simpler built-in check is used).')) {
+      useYamnet = false; $('#useYamnet').checked = false; try { localStorage.removeItem(CONSENT_KEY); } catch (_) { /* ignore */ } refreshYamnetState();
+    }
+  }
   const opts = {
     file, model: $('#model').value, start: num('startSec', 0, 0, 100000), len: num('lenSec', 60, 5, MAX_WINDOW),
     numClips: Math.round(num('numClips', 3, 1, 10)), minLen: num('minLen', 10, 5, 120), maxLen: num('maxLen', 30, 8, 180), intensity: $('#intensity').value,
     useScenes: !!($('#useScenes') && $('#useScenes').checked),
-    forceAsr: !!($('#forceAsr') && $('#forceAsr').checked)
+    forceAsr: !!($('#forceAsr') && $('#forceAsr').checked),
+    useYamnet
   };
   revokeExportUrls();                       // clips exported from an earlier analysis are released
   if (st.videoUrl) { try { URL.revokeObjectURL(st.videoUrl); } catch (_) { /* ignore */ } st.videoUrl = null; $('#vid').removeAttribute('src'); }
@@ -806,6 +868,7 @@ async function start() {
   run.pcm = null;                           // the audio is only needed during analysis; free it before any export
   st.running = false;
   $('#btnRun').classList.remove('hidden'); $('#btnCancel').classList.add('hidden');
+  refreshYamnetState();
   paint();
   showResult(ok, errMsg);
   try { $('#resultCard').scrollIntoView({ block: 'start', behavior: 'smooth' }); } catch (_) { /* ignore */ }
@@ -873,12 +936,29 @@ function showRecovery() {
   if (f.len !== undefined) { $('#lenSec').value = String(f.len); st.lenTouched = true; }
   if (f.model && MODELS[f.model]) $('#model').value = f.model;
 }
+/* sound-model consent, stored state and removal */
+async function refreshYamnetState() {
+  const el = $('#yamnetState'), btn = $('#btnYamnetClear'); if (!el) return;
+  let stored = false; try { stored = await ((window.__CLIPGEN_TEST__ && window.__CLIPGEN_TEST__.yamnetStored) ? window.__CLIPGEN_TEST__.yamnetStored() : yamnetStored()); } catch (_) { stored = false; }
+  el.textContent = 'Sound model: ' + (stored ? 'model stored in this browser (no download needed).' : 'not downloaded. One-time download if you use it: model ≈' + YAMNET.approxModelMB + ' MB + engine ≈' + YAMNET.approxRuntimeMB + ' MB = ≈' + YAMNET.approxTotalMB + ' MB.') + (($('#useYamnet') && $('#useYamnet').checked) && !stored ? ' You will be asked to confirm before anything is downloaded.' : '');
+  if (btn) btn.classList.toggle('hidden', !stored);
+}
+function bootYamnetUi() {
+  const cb = $('#useYamnet'); if (!cb) return;
+  // remembered consent only re-ticks the box while the model is actually stored; otherwise nothing is ticked and nothing can download
+  (async () => { try { const stored = await ((window.__CLIPGEN_TEST__ && window.__CLIPGEN_TEST__.yamnetStored) ? window.__CLIPGEN_TEST__.yamnetStored() : yamnetStored()); if (stored && localStorage.getItem(CONSENT_KEY) === '1') cb.checked = true; } catch (_) { /* private mode */ } refreshYamnetState(); })();
+  cb.addEventListener('change', () => { try { if (cb.checked) localStorage.setItem(CONSENT_KEY, '1'); else localStorage.removeItem(CONSENT_KEY); } catch (_) { /* ignore */ } refreshYamnetState(); });
+  const btn = $('#btnYamnetClear');
+  if (btn) btn.addEventListener('click', async () => { try { await ((window.__CLIPGEN_TEST__ && window.__CLIPGEN_TEST__.yamnetClear) ? window.__CLIPGEN_TEST__.yamnetClear() : yamnetClear()); } catch (_) { /* ignore */ } try { localStorage.removeItem(CONSENT_KEY); } catch (_) { /* ignore */ } cb.checked = false; refreshYamnetState(); });
+  refreshYamnetState();
+}
 function boot() {
   buildSteps();
   $('#model').innerHTML = Object.entries(MODELS).map(([k, v]) => '<option value="' + k + '"' + (k === 'base.en' ? ' selected' : '') + '>' + esc(v.label) + '</option>').join('');
   $('#file').addEventListener('change', () => { const f = $('#file').files[0]; $('#btnRun').disabled = !f; if (f) readDuration(f); });
   $('#lenSec').addEventListener('input', () => { st.lenTouched = true; });
   $('#btnRun').addEventListener('click', start);
+  bootYamnetUi();
   $('#btnCancel').addEventListener('click', cancel);
   $('#vid').addEventListener('timeupdate', () => { const v = $('#vid'); if (stopAt !== null && v.currentTime >= stopAt) { v.pause(); stopAt = null; } });
   $('#btnCopy').addEventListener('click', async () => {

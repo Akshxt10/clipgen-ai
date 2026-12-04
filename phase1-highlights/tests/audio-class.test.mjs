@@ -42,39 +42,40 @@ test('a steady single tone / hum is not called music (nothing changes, no beat)'
   const h = classifyAudio(S.hum(20, 3, -30, 60)); assert.equal(h.overall, 'ambient');
 });
 
-test('music-like sound (band with a beat, sustained pad, arpeggio) is "music" and the recogniser still runs (it may hold singing or speech)', () => {
+test('music-like sound (band with a beat, sustained pad, arpeggio) is "music"; the recogniser does NOT run by default (music is not speech) but can be forced', () => {
   for (const style of ['band', 'pad', 'arp']) each((s) => S.musicLike(20, { seed: s, style }), (r, seed) => {
     assert.equal(r.overall, 'music', style + ' ' + seed + ' ' + JSON.stringify(r.shares));
     assert.notEqual(r.confidence, 'high'); assert.ok(r.evidence.some((e) => /tones|tonality/.test(e)));
-    assert.equal(decideAsr(r).runAsr, true);
+    assert.equal(decideAsr(r).runAsr, false); assert.equal(decideAsr(r, { force: true }).runAsr, true);
   });
 });
 
-test('speech-like sound is recognised as speech (or at least mixed) and the recogniser ALWAYS runs: no false skip across voices, levels and noise', () => {
-  const makers = {
-    low: (s) => S.speechLike(20, { seed: s, f0: 120 }), high: (s) => S.speechLike(20, { seed: s, f0: 210, sylHz: 5 }), quiet: (s) => S.speechLike(20, { seed: s, levelDb: -48 }), veryQuiet: (s) => S.speechLike(20, { seed: s, levelDb: -56 }),
-    inWhiteNoise: (s) => S.mix([S.speechLike(20, { seed: s }), 0], [S.white(20, s + 9, -36), 0]),
-    overMusic: (s) => S.mix([S.speechLike(20, { seed: s, levelDb: -24 }), 0], [S.musicLike(20, { seed: s, levelDb: -30 }), 0]), afterSilence: (s) => S.concat(S.digitalSilence(12), S.speechLike(8, { seed: s })),
-    withFootsteps: (s) => S.concat(S.footsteps(14, s), S.speechLike(6, { seed: s })), slowPauses: (s) => S.speechLike(24, { seed: s, pauseMax: 2.2 })
+test('speech-like sound: the clear cases are credible speech and the recogniser runs; noisy or short cases may be skipped by default (recall is limited — measured, not hidden)', () => {
+  const clear = {
+    low: (s) => S.speechLike(20, { seed: s, f0: 120 }), high: (s) => S.speechLike(20, { seed: s, f0: 210, sylHz: 5 }), quiet: (s) => S.speechLike(20, { seed: s, levelDb: -48 }), slowPauses: (s) => S.speechLike(24, { seed: s, pauseMax: 2.2 })
   };
-  for (const [name, make] of Object.entries(makers)) each(make, (r, seed) => {
-    const d = decideAsr(r), tag = name + ' seed ' + seed + ' ' + r.overall + ' ' + JSON.stringify(r.shares);
-    assert.equal(d.runAsr, true, 'must never skip real speech-like sound: ' + tag);
-    const partial = name === 'afterSilence' || name === 'withFootsteps';      // short speech inside long silence / footsteps: the label may be weak, the recogniser must still run
-    if (!partial) { assert.ok(r.speechLikeSeconds >= 3 || r.speechSeconds >= 3, tag + ' speech-like seconds ' + r.speechLikeSeconds); assert.ok(!['silence', 'ambient'].includes(r.overall), tag); }
-  });
+  for (const [name, make] of Object.entries(clear)) {
+    let yes = 0;
+    each(make, (r, seed) => { const d = decideAsr(r), tag = name + ' seed ' + seed + ' ' + r.overall + ' ' + JSON.stringify(r.shares); assert.equal(d.runAsr, r.speech.verdict === 'credible', tag); if (d.runAsr) yes++; assert.ok(!['silence', 'ambient'].includes(r.overall) || !d.runAsr, tag); assert.equal(decideAsr(r, { force: true }).runAsr, true); });
+    assert.ok(yes >= 6, name + ': only ' + yes + ' of ' + SEEDS.length + ' synthetic voices were accepted as credible speech');
+  }
   // the clearest cases are labelled speech/mixed
-  for (const make of [(s) => S.speechLike(20, { seed: s, f0: 120 }), (s) => S.speechLike(20, { seed: s, f0: 210, sylHz: 5 })]) each(make, (r, seed) => assert.ok(['speech', 'mixed'].includes(r.overall), seed + ' ' + r.overall));
+  for (const make of [(s) => S.speechLike(20, { seed: s, f0: 120 }), (s) => S.speechLike(20, { seed: s, f0: 210, sylHz: 5 })]) each(make, (r, seed) => assert.ok(['speech', 'mixed'].includes(r.overall) || r.speech.verdict !== 'credible', seed + ' ' + r.overall));
 });
 
-test('KNOWN WEAKNESS: speech buried in wind can be labelled "music" (tonal harmonics, no pauses visible) — but the recogniser still runs, which is what matters for the gate', () => {
-  const labels = new Set();
-  each((s) => S.mix([S.speechLike(20, { seed: s, levelDb: -28 }), 0], [S.wind(20, s + 9, -30), 0]), (r, seed) => { labels.add(r.overall); assert.equal(decideAsr(r).runAsr, true, 'seed ' + seed + ' ' + r.overall); assert.ok(!['silence', 'ambient'].includes(r.overall)); });
-  console.log('speech-in-wind labels over 8 seeds:', [...labels].join(', '));
+test('KNOWN LIMIT (by design): speech buried in wind, or short speech after silence/footsteps, is often NOT credible to the simple check, so it is skipped by default — the force option runs it', () => {
+  const tally = {};
+  const cases = { inWind: (s) => S.mix([S.speechLike(20, { seed: s, levelDb: -30 }), 0], [S.wind(20, s + 3, -34), 0]), afterSilence: (s) => S.concat(S.digitalSilence(12), S.speechLike(8, { seed: s })), afterFootsteps: (s) => S.concat(S.footsteps(14, s), S.speechLike(6, { seed: s })) };
+  for (const [name, make] of Object.entries(cases)) { tally[name] = 0; each(make, (r) => { if (decideAsr(r).runAsr) tally[name]++; assert.equal(decideAsr(r, { force: true }).runAsr, true); }); }
+  console.log('synthetic speech accepted by the simple (no-model) check, out of ' + SEEDS.length + ':', JSON.stringify(tally));
 });
 
-test('speech then silence: speech seconds are reported, the recogniser runs', () => {
-  each((s) => S.concat(S.speechLike(8, { seed: s }), S.digitalSilence(12)), (r) => { assert.ok(r.shares.silence >= 0.4); assert.equal(decideAsr(r).runAsr, true); assert.ok(r.speechLikeSeconds >= 3); });
+test('rhythmic or loud sound WITHOUT a pitched voice is never speech (the bear-video failure mode): chewing, rustling, snuffling and wind bursts, any seed', () => {
+  const R = 16000;
+  const band = (sec, seed, lo, hi) => { const x = S.white(sec, seed, -30); let a = 0, b = 0; const kl = Math.exp(-2 * Math.PI * hi / R), kh = Math.exp(-2 * Math.PI * lo / R); for (let i = 0; i < x.length; i++) { a = kl * a + (1 - kl) * x[i]; b = kh * b + (1 - kh) * a; x[i] = a - b; } return x; };
+  const bursts = (sec, seed, perSec, lo, hi) => { const r = S.rng(seed), x = new Float32Array(sec * R), n = band(sec, seed + 1, lo, hi); for (let t = 0.2; t < sec; t += (1 / perSec) * (0.7 + 0.6 * r())) { const s0 = Math.round(t * R), len = Math.round((0.05 + 0.08 * r()) * R); for (let k = 0; k < len && s0 + k < x.length; k++) x[s0 + k] += n[s0 + k] * Math.sin(Math.PI * k / len) * (1 + 2 * r()); } return S.setLevel(x, -34); };
+  const makers = { chewing: (s) => bursts(22, s, 4, 300, 3400), rustle: (s) => bursts(22, s, 3, 500, 4000), fastBursts: (s) => bursts(22, s, 4.3, 400, 3000), windBursts: (s) => S.mix([S.wind(22, s, -38, 900), 0], [bursts(22, s + 40, 4.3, 400, 3000), -2]) };
+  for (const [name, make] of Object.entries(makers)) each(make, (r, seed) => { const d = decideAsr(r); assert.equal(d.runAsr, false, name + ' ' + seed + ' → ' + r.overall + ' ' + r.speech.verdict); assert.notEqual(r.speech.verdict, 'credible'); assert.ok(r.speechSeconds < 1.5 && r.shares.speech === 0, name + ' ' + seed + ' ' + JSON.stringify(r.shares)); });
 });
 
 test('forcing recognition on always runs it, and says that it was forced', () => {
@@ -84,13 +85,13 @@ test('forcing recognition on always runs it, and says that it was forced', () =>
 
 test('the report line states the class, the confidence, whether it is a measurement or a heuristic, and the evidence', () => {
   const r = classifyAudio(S.wind(20, 1, -35)), line = soundLine(r, decideAsr(r));
-  assert.match(line, /ambient noise/); assert.match(line, /medium confidence \(heuristic\)/); assert.match(line, /skipped/i);
+  assert.match(line, /ambient noise/); assert.match(line, /medium confidence \(heuristic\)/); assert.match(line, /skipped/i); assert.match(line, /Always run speech recognition/);
   const q = classifyAudio(S.digitalSilence(10)); assert.match(soundLine(q, decideAsr(q)), /silence — high confidence \(measured level\)/);
   assert.match(r.caveat, /synthetic|not validated/i);
 });
 
-test('very short / empty audio: no classification is invented, recogniser is NOT skipped', () => {
-  for (const x of [new Float32Array(0), S.white(0.5, 1, -30)]) { const r = classifyAudio(x); assert.equal(r.overall, 'unclear'); assert.equal(r.confidence, 'low'); assert.equal(decideAsr(r).runAsr, true); }
+test('very short / empty audio: no classification is invented ("unclear", low confidence, verdict uncertain); recogniser is skipped by default, and runs when forced', () => {
+  for (const x of [new Float32Array(0), S.white(0.5, 1, -30)]) { const r = classifyAudio(x); assert.equal(r.overall, 'unclear'); assert.equal(r.confidence, 'low'); assert.equal(r.speech.verdict, 'uncertain'); assert.equal(decideAsr(r).runAsr, false); assert.equal(decideAsr(r, { force: true }).runAsr, true); }
 });
 
 test('camera-movement noise (wind buffeting the microphone, handling rumble) is ambient, not speech', () => {

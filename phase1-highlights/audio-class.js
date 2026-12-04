@@ -149,6 +149,7 @@ function classify(w) {
   let speech = 0.3 * s1 + 0.35 * s2 + 0.25 * s3 + 0.1 * s4;
   if (Math.min(s1, s2) < 0.15) speech *= 0.5;                  // speech needs BOTH a syllable rhythm and real pauses/dips
   speech *= 0.3 + 0.7 * clamp((w.mid - 0.15) / 0.3);          // speech keeps most of its energy in the voice band; thumps, rumble and hum do not
+  speech *= 0.3 + 0.7 * clamp(w.voicedFrac / 0.12);           // …and speech has a pitched voice: rhythmic bursts with no pitch (chewing, rustling, footsteps) are not speech
   const m1 = clamp((w.tonal - 0.12) / 0.3), m2 = 1 - clamp((w.cv - 0.35) / 0.4), m3 = clamp((w.beat - 0.25) / 0.35);
   let music = 0.45 * m1 + 0.2 * m2 + 0.2 * m3 + 0.15 * clamp(w.flux / 0.06);
   if (m1 < 0.2) music *= 0.4;                                  // music needs sustained tones
@@ -172,8 +173,8 @@ function classify(w) {
  */
 export function classifyAudio(pcm, rate = AC.rate) {
   const seconds = pcm.length / rate;
-  const out = { method: 'dsp-v1', seconds: round(seconds, 2), windows: [], shares: { silence: 0, ambient: 0, music: 0, speech: 0, unclear: 0 }, overall: 'unclear', confidence: 'low', confidenceValue: 0, speechSeconds: 0, speechLikeSeconds: 0, maxSpeechScore: 0, features: {}, evidence: [], caveat: 'Heuristic signal measurements, tested on synthetic sounds only — not validated on real recordings.' };
-  if (!pcm.length || seconds < 1.5) { out.evidence.push('Too little audio (' + round(seconds, 1) + ' s) to classify.'); return out; }
+  const out = { method: 'dsp-v2', seconds: round(seconds, 2), windows: [], shares: { silence: 0, ambient: 0, music: 0, speech: 0, unclear: 0 }, overall: 'unclear', confidence: 'low', confidenceValue: 0, speechSeconds: 0, speechLikeSeconds: 0, maxSpeechScore: 0, features: {}, evidence: [], caveat: 'Heuristic signal measurements, tested on synthetic sounds only — not validated on real recordings.' };
+  if (!pcm.length || seconds < 1.5) { out.evidence.push('Too little audio (' + round(seconds, 1) + ' s) to classify.'); out.speech = { method: 'dsp', verdict: 'uncertain', credibleSeconds: 0, runs: [], maxScore: 0, reason: 'Too little audio (' + round(seconds, 1) + ' s) to tell whether it contains speech.' }; return out; }
   const skip = Math.max(1, Math.ceil(seconds / AC.maxSpectralSeconds));
   const env = envelope(pcm, AC.hopEnv), envRate = rate / AC.hopEnv, F = analyseFrames(pcm, rate, skip);
   const nStep = Math.max(1, Math.round(seconds / AC.step)), feats = [];
@@ -195,7 +196,7 @@ export function classifyAudio(pcm, rate = AC.rate) {
     const w = { t: round(c, 2), levelDb: round(levelDb, 1), syl: m.syl, cv: m.cv, depthDb: m.depthDb, beat, mid: ex.mid, flux: ex.flux, voicedFrac: act ? vo / act : 0, glide, tonal: tonality(F, f0i, f1i), n: m.n };
     feats.push(w);
     const k = classify(w);
-    out.windows.push({ t: w.t, cls: k.cls, speech: k.speech, music: k.music });
+    out.windows.push({ t: w.t, cls: k.cls, speech: k.speech, music: k.music, voiced: round(w.voicedFrac, 2) });
     w.k = k;
   }
   const n = feats.length, share = (cls) => out.windows.filter((w) => w.cls === cls).length / n;
@@ -218,6 +219,9 @@ export function classifyAudio(pcm, rate = AC.rate) {
   const wc = out.windows.length ? feats.reduce((a, w) => a + w.k.conf, 0) / n : 0;
   out.confidenceValue = round(wc, 2);
   out.confidence = out.overall === 'silence' ? (S.silence >= 0.9 ? 'high' : 'medium') : out.overall === 'unclear' ? 'low' : wc >= 0.6 && Math.max(S.speech, S.music, quiet) >= 0.7 ? 'medium' : 'low';
+  out.speech = dspSpeechVerdict(out);
+  // the label must not claim more than the verdict: "speech"/"mixed" only when the speech verdict is credible, otherwise it is "unclear"
+  if ((out.overall === 'speech' || out.overall === 'mixed') && out.speech.verdict !== 'credible') { out.overall = 'unclear'; out.confidence = 'low'; out.confidenceValue = Math.min(out.confidenceValue || 0.3, 0.3); }
   // evidence, from the numbers
   const F2 = out.features, pct = (x) => Math.round(x * 100) + '%';
   out.evidence.push('Average level ' + F2.meanLevelDb + ' dBFS; ' + pct(S.silence) + ' of the time is practically inaudible (below ' + AC.silenceDb + ' dBFS).');
@@ -229,19 +233,38 @@ export function classifyAudio(pcm, rate = AC.rate) {
   if (out.overall === 'unclear') out.evidence.push('The measurements do not clearly match speech, music or plain noise (shares: ' + Object.entries(S).map(([k, v]) => k + ' ' + pct(v)).join(', ') + ').');
   return out;
 }
+/**
+ * Speech verdict from the plain signal measurements alone (used when the sound model is not available). Deliberately strict: rhythm and
+ * loudness changes are NOT speech. Credible speech needs lasting runs of windows that score as speech AND carry a pitched voice.
+ *   credible  ≥ 4 s in runs of ≥ 6 consecutive speech windows (3 s) with pitched sound, ≥ 15 % of the clip (or ≥ 10 s)
+ *   none      practically everything is silence/ambient and nothing scores as speech
+ *   uncertain everything else
+ */
+export function dspSpeechVerdict(k) {
+  const W = k.windows, n = W.length, hop = AC.step, ok = (w) => w.cls === 'speech' && (w.voiced || 0) >= 0.1;
+  const runs = [];
+  for (let i = 0; i < n;) { if (!ok(W[i])) { i++; continue; } let j = i; while (j + 1 < n && ok(W[j + 1])) j++; if (j - i + 1 >= 6) runs.push({ s: round(W[i].t - hop / 2, 1), e: round(W[j].t + hop / 2, 1), windows: j - i + 1 }); i = j + 1; }
+  const credibleSeconds = round(runs.reduce((a, r) => a + r.windows * hop, 0), 1), seconds = n * hop;
+  const quiet = k.shares.silence + k.shares.ambient;
+  let verdict, reason;
+  if (credibleSeconds >= 4 && (credibleSeconds / Math.max(seconds, 1) >= 0.15 || credibleSeconds >= 10)) { verdict = 'credible'; reason = 'Lasting speech-like sound with a pitched voice: ' + credibleSeconds + ' s in ' + runs.length + ' stretch(es). (Simple signal check; the sound model was not used.)'; }
+  else if (n && quiet >= AC.skipAmbientShare && k.maxSpeechScore < AC.skipMaxSpeechScore && k.speechSeconds < 1.5 && (k.speechLikeSeconds || 0) < 1.5) { verdict = 'none'; reason = 'Practically everything is ' + (k.overall === 'silence' ? 'silent' : 'silence or steady noise') + ' and nothing sounds like speech (best speech score ' + k.maxSpeechScore + '). (Simple signal check; the sound model was not used.)'; }
+  else { verdict = 'uncertain'; reason = 'The simple signal check cannot tell whether this is speech: ' + (credibleSeconds ? credibleSeconds + ' s of lasting pitched speech-like sound is below the bar (needs ≥ 4 s and ≥ 15% of the clip)' : 'no lasting stretch of speech-like sound with a pitched voice') + '; rhythm and loudness changes alone are not accepted as speech. (Sound model not used.)'; }
+  return { method: 'dsp', verdict, credibleSeconds, runs, maxScore: k.maxSpeechScore, reason };
+}
 function lowerBound(a, x) { let lo = 0, hi = a.length; while (lo < hi) { const m = (lo + hi) >> 1; if (a[m] < x) lo = m + 1; else hi = m; } return lo; }
 
 /**
  * decideAsr(sound, { force }) → { runAsr, credibleSpeech: 'yes'|'no'|'unclear', reason }
- * The recogniser is skipped ONLY when almost everything is silence/ambient AND nothing scores as speech-like. Doubt → run it.
+ * Speech recognition runs ONLY when the sound check found CREDIBLE speech (sound.speech.verdict === 'credible'), or when the user forces it.
+ * Uncertain → skipped. Rhythm, pitch or loudness alone never start it.
  */
 export function decideAsr(sound, { force = false } = {}) {
-  const S = sound.shares, quiet = S.silence + S.ambient;
-  const none = sound.method && sound.seconds >= 1.5 && quiet >= AC.skipAmbientShare && sound.maxSpeechScore < AC.skipMaxSpeechScore && sound.speechSeconds < 1.5 && (sound.speechLikeSeconds || 0) < 1.5 && (sound.overall === 'silence' || sound.overall === 'ambient');
-  if (force) return { runAsr: true, credibleSpeech: none ? 'no' : sound.overall === 'speech' || sound.overall === 'mixed' ? 'yes' : 'unclear', reason: 'Speech recognition was forced on by you' + (none ? ' although the sound check found no credible speech' : '') + '.' };
-  if (none) return { runAsr: false, credibleSpeech: 'no', reason: 'No credible speech: ' + Math.round(quiet * 100) + '% of the audio is ' + (sound.overall === 'silence' ? 'silent' : 'silence or steady ambient noise') + ' and nothing sounds like speech (best speech score ' + sound.maxSpeechScore + ', limit ' + AC.skipMaxSpeechScore + '). Speech recognition was skipped; it invents text on audio like this.' };
-  const yes = sound.overall === 'speech' || sound.overall === 'mixed';
-  return { runAsr: true, credibleSpeech: yes ? 'yes' : 'unclear', reason: yes ? 'Speech-like sound found (' + Math.max(sound.speechSeconds, sound.speechLikeSeconds || 0) + ' s).' : 'Not clearly free of speech (' + sound.overall + '), so speech recognition runs; words it invents over non-speech sound are removed afterwards.' };
+  const sp = sound.speech || { verdict: 'uncertain', reason: 'No speech verdict was available.' };
+  const credibleSpeech = sp.verdict === 'credible' ? 'yes' : sp.verdict === 'none' ? 'no' : 'unclear';
+  if (force) return { runAsr: true, credibleSpeech, forced: true, reason: 'Speech recognition was forced on by you' + (sp.verdict === 'credible' ? '' : ' although the sound check did not find credible speech (' + sp.verdict + ')') + '.' };
+  if (sp.verdict === 'credible') return { runAsr: true, credibleSpeech, forced: false, reason: sp.reason };
+  return { runAsr: false, credibleSpeech, forced: false, reason: (sp.verdict === 'none' ? 'No credible speech, so speech recognition was skipped (it invents text on audio like this). ' : 'Speech is not clearly present, so speech recognition was skipped by default (it invents text on audio like this). ') + sp.reason + ' Tick “Always run speech recognition” to run it anyway.' };
 }
 
 /** one line for the verdict / report */

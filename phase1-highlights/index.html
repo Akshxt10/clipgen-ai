@@ -33,8 +33,12 @@
     </div>
     <label class="radio" style="display:block;margin:8px 0"><input type="checkbox" id="useScenes" checked> Look at the picture for scene changes</label>
     <p class="note">Takes a few small, low-resolution frames (nothing stored or uploaded, about 1 minute at most) and measures how much the picture changes over time (cuts, fades, busy vs. calm moments). It only measures pixels: it does not recognise people, objects or action. If this step ever makes Safari stop, untick it. The report says whether it really ran.</p>
+    <label class="radio" style="display:block;margin:8px 0"><input type="checkbox" id="useYamnet"> Use the sound model (YAMNet) to tell speech from other sounds</label>
+    <p class="note" id="yamnetNote"><b>One-time download, about 17.5 MB in total:</b> the sound model (YAMNet) ≈ 7.5 MB, plus the engine that runs it (ONNX Runtime) ≈ 10 MB (size not measured). Nothing downloads until you tap Find highlights and confirm. The model is stored in this browser (the button below removes it); the engine is kept by Safari's own cache, which you can clear in Safari's settings. It runs on this phone only: your video and audio are never uploaded. It helps tell speech from animal sounds, wind, footsteps and music. Without it the page uses a simpler built-in check. If the download fails, the page falls back to that check; tap Find highlights again to retry. Model: YAMNet (Google, Apache-2.0).</p>
+    <p class="note" id="yamnetState">Sound model: not downloaded.</p>
+    <button id="btnYamnetClear" class="btn small hidden" type="button">Remove the stored sound model</button>
     <label class="radio" style="display:block;margin:8px 0"><input type="checkbox" id="forceAsr"> Always run speech recognition</label>
-    <p class="note">Normally the page first checks what the sound is (silence, steady noise, music, speech). If there is clearly no speech, it skips speech recognition, because that model invents words (such as “[MUSIC PLAYING]” or “Thank you.”) over sound with no speech. Tick this to run it anyway.</p>
+    <p class="note">The page first checks what the sound is. Speech recognition runs only when there is <b>credible</b> speech; when the sound check is unsure, or finds silence, noise, animals or music, it is skipped, because the speech model invents words (such as “[MUSIC PLAYING]”, “Thank you.” or “Good night, other mom guys.”) over sound with no speech. Tick this to run it anyway, for example if your video has speech and the page skipped it.</p>
     <label for="model">Speech model</label>
     <select id="model"></select>
     <button id="btnRun" class="btn" disabled>▶ Find highlights</button>
