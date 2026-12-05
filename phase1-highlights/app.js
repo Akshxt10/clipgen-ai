@@ -24,10 +24,11 @@ import { filterTranscript, noSpeechResult } from './speech-gate.js';
 import { loadYamnet, isStored as yamnetStored, clearStored as yamnetClear, YAMNET } from './yamnet.js';
 import { logMel, patchCount, patchBatch } from './yamnet-frontend.js';
 import { analyseScores, mergeSound, groupLine } from './sound-evidence.js';
+import { buildDiagnostics, diagSummaryLines, diagDetailText } from './yamnet-diagnostics.js';
 import { planChunks, checkpointKey, transcribeChunked } from './asr-chunks.js';
 import { clipWindow, buildClipCaptions, exportArgs, parseProbe, judgeOutput, progressFromLog, safeFileName, runExportQueue, captionVisibility, BAND, VF_BASE, OUT_W, OUT_H } from './export.js';
 
-const VERSION = 'highlights-v5';
+const VERSION = 'highlights-v5-diag1';
 const CONSENT_KEY = 'clipgen-yamnet-consent';
 const FLAG_KEY = 'clipgen-highlights-run';
 const CKPT_KEY = 'clipgen-highlights-ckpt';
@@ -255,6 +256,12 @@ async function stepSound() {
       const ev = analyseScores({ scores, n, labels: model.labels, duration: run.dur });
       sound = mergeSound(run.dsp, ev);
       run.rec.soundModel = { requested: true, used: true, info: model.info, patches: n, groupCounts: ev.groupCounts, labelProblems: ev.labelProblems };
+      // DIAGNOSTICS ONLY (yamnet-diagnostics.js): reads the scores, audio and log-mel; changes nothing and nothing below depends on it.
+      // Its own try/catch, so a diagnostics problem can never change or stop the sound check. The long tables go to run.diagText (Copy report only).
+      try {
+        const d = buildDiagnostics({ scores, n, labels: model.labels, pcm: run.pcm, rate: RATE, mel, frames, groupWindows: ev.windows });
+        run.diag = d; run.diagText = diagDetailText(d);
+      } catch (e2) { run.diag = { ok: false, error: msg(e2) }; run.diagText = ''; addLog('[sound-model] diagnostics failed (decisions unaffected): ' + msg(e2)); }
     } catch (e) {
       if (run.cancelled) throw e;
       run.rec.soundModel = { requested: true, used: false, failure: { code: e && e.code ? e.code : 'error', message: msg(e) } };
@@ -523,6 +530,7 @@ function buildReport(ok, errMsg) {
     L.push('SOUND MODEL: ' + (!sm.requested ? 'NOT USED — you have not allowed the one-time download (the simple built-in check decided)' : sm.used ? 'YAMNet used · ' + (sm.info.fromCache ? 'from this browser\'s stored copy' : 'downloaded ' + sm.info.downloadedMB + ' MB (stored: ' + (sm.info.cached ? 'yes' : 'no') + ')') + ' · runtime onnxruntime-web ' + sm.info.ort + ' (wasm, 1 thread) · input “' + sm.info.inputName + '” output “' + sm.info.outputName + '” · ' + sm.patches + ' windows · load ' + (sm.info.ms.total || 0) + ' ms · released afterwards: ' + (sm.released ? 'yes' : 'no') + ' · matched class names ' + JSON.stringify(sm.groupCounts) : 'REQUESTED BUT FAILED (' + (sm.failure && sm.failure.code) + '): ' + (sm.failure && sm.failure.message) + ' — the simple built-in check decided instead'));
     L.push('SPEECH EVIDENCE: verdict ' + (sp.verdict || 'n/a') + ' (' + (sp.method || r.sound.method) + ') · CREDIBLE speech ' + (sp.credibleSeconds === undefined ? 'n/a' : sp.credibleSeconds + ' s') + (sp.runs && sp.runs.length ? ' in ' + sp.runs.map((x) => x.s + '–' + x.e + ' s').slice(0, 8).join(', ') : '') + ' · speech-LIKE by the signal check ' + (r.sound.dsp && r.sound.dsp.speechLikeSeconds !== undefined ? r.sound.dsp.speechLikeSeconds : r.sound.speechLikeSeconds) + ' s (rhythm/pitch only — not proof of speech) · ' + (sp.reason || ''));
     if (r.sound.groups) L.push('OTHER SOUNDS (YAMNet, reported separately, never used as speech evidence): ' + ['animal', 'environment', 'movement', 'music', 'otherVoice'].map((g) => groupLine(g, r.sound.groups[g])).join(' · '));
+    if (sm.requested && sm.used) L.push(...diagSummaryLines(run.diag));
     L.push('SPEECH RECOGNITION: ' + (r.sound.decision.runAsr ? 'ran' : 'SKIPPED') + ' · ' + r.sound.decision.reason + (run.opts.forceAsr ? ' · forced on by the user' : ''));
   }
   if (r.gate) {
@@ -962,9 +970,9 @@ function boot() {
   $('#btnCancel').addEventListener('click', cancel);
   $('#vid').addEventListener('timeupdate', () => { const v = $('#vid'); if (stopAt !== null && v.currentTime >= stopAt) { v.pause(); stopAt = null; } });
   $('#btnCopy').addEventListener('click', async () => {
-    const t = $('#report').value;
+    const t = $('#report').value + (run && run.diagText ? '\n\n' + run.diagText : '');      // the long sound-model tables are added here only
     try { await navigator.clipboard.writeText(t); $('#btnCopy').textContent = 'Copied ✓'; }
-    catch (_) { $('#report').select(); $('#btnCopy').textContent = 'Select all and copy manually'; }
+    catch (_) { if (run && run.diagText) $('#report').value = t; $('#report').select(); $('#btnCopy').textContent = 'Select all and copy manually'; }      // fallback only: the box then holds the long tables too, so a manual copy is complete
     setTimeout(() => { $('#btnCopy').textContent = 'Copy report'; }, 2500);
   });
   document.querySelectorAll('input[name=mine],input[name=xplay],input[name=xsync],input[name=xsave]').forEach((r) => r.addEventListener('change', () => { if (run && !st.running) buildReport(run.ok, run.err); }));

@@ -163,7 +163,7 @@ async function newPage(ctx, { recognizer, source, yamnet = null }) {
     // STAND-IN sound model (not YAMNet): returns scripted class scores so the page's consent / gate / release logic can be tested
     if (yam) {
       const idx = (n) => yamLabels.indexOf(n); let stored = !!window.__YAM_STORED;
-      const scenes = { speech: () => ({ Speech: 0.9 }), animal: () => ({ Growling: 0.7, 'Wild animals': 0.5, Wind: 0.6 }), blip: (i) => (i < 3 ? { Speech: 0.9 } : {}) };
+      const scenes = { speech: () => ({ Speech: 0.9 }), animal: () => ({ Growling: 0.7, 'Wild animals': 0.5, Wind: 0.6 }), blip: (i) => (i < 3 ? { Speech: 0.9 } : {}), nan: (i) => (i % 2 ? { Speech: NaN, Growling: 0.7 } : { Speech: 0.9, Dog: Infinity }) };
       window.__CLIPGEN_TEST__.yamnetStored = async () => stored;
       window.__CLIPGEN_TEST__.yamnetClear = async () => { stored = false; window.__events.push('yamnet-clear'); };
       window.__CLIPGEN_TEST__.yamnet = { load: async (o) => {
@@ -522,6 +522,45 @@ test('sound model ticked + model hears credible speech → loaded with consent, 
   const r = await page.evaluate(() => window.__highlightsTest.run.rec.sound); assert.equal(r.overall, 'speech'); assert.match(r.method, /yamnet/);
   assert.ok(await page.evaluate(() => localStorage.getItem('clipgen-yamnet-consent') === '1'), 'consent remembered in this browser');
   const dlg = dialogs.get(page); assert.equal(dlg.length, 1, 'asked exactly once, before downloading'); assert.match(dlg[0], /about 17\.5 MB in total/); assert.match(dlg[0], /sound model \(YAMNet\): about 7\.5 MB/); assert.match(dlg[0], /ONNX Runtime\): about 10 MB/); assert.match(dlg[0], /never uploaded/);
+  assert.deepEqual(errors, []); await ctx.close();
+});
+const copyOf = async (page) => { await page.evaluate(() => { window.__copied = null; Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (t) => { window.__copied = t; } } }); }); await page.click('#btnCopy'); await page.waitForFunction(() => window.__copied !== null); return page.evaluate(() => window.__copied); };
+test('sound diagnostics: the page shows a SHORT read-only summary, the long tables are only in Copy report, and the verdict is the same as without them', async () => {
+  const ctx = await browser.newContext(); const { page, errors } = await newPage(ctx, { recognizer: 'short', source: talkSrc, yamnet: 'speech' });
+  await runWith(page, talkSrc, { yamnet: true });
+  const rep = await page.inputValue('#report');
+  assert.match(rep, /SOUND DIAGNOSTICS \(read-only — nothing below was used for any decision\): \d+ windows · audio \d+ samples = [\d.]+ s/); assert.match(rep, /log-mel \d+×64 checksum [0-9a-f]{8}/);
+  assert.match(rep, /DIAG TOP-1 CLASS PER WINDOW: #\d+ Speech ×\d+/); assert.match(rep, /DIAG SPEECH CLASSES/); assert.match(rep, /DIAG LOUDNESS/); assert.match(rep, /tap Copy report/);
+  assert.ok(!/TOP 10 PER WINDOW|FOCUS TABLE \(CSV\)|^w000 t=/m.test(rep), 'the long per-window tables are NOT in the on-page report');
+  const copied = await copyOf(page);
+  assert.ok(copied.startsWith(rep), 'Copy report = the on-page report …'); assert.match(copied, /===== SOUND MODEL DIAGNOSTICS \(appended by Copy report/); assert.match(copied, /TOP 10 PER WINDOW \(class index, official name, raw score\):/);
+  const top = copied.split('\n').filter((l) => /^w\d{3} t=/.test(l)); const n = await page.evaluate(() => window.__highlightsTest.run.rec.soundModel.patches);
+  assert.equal(top.length, n, 'one top-10 line per window'); assert.match(top[0], /\| #\d+ Speech 0\.900 ;/); assert.equal(top[0].split(' ; ').length, 10);
+  assert.match(copied, /FOCUS TABLE \(CSV\) columns: window,t,rmsDbfs,gate_speech/); assert.match(copied, /===== END OF SOUND MODEL DIAGNOSTICS =====/);
+  const r = await page.evaluate(() => window.__highlightsTest.run); assert.equal(r.rec.sound.speech.verdict, 'credible'); assert.equal(r.rec.sound.overall, 'speech'); assert.equal(r.soundDecision.runAsr, true); assert.equal(await asrCalls(page), 1);
+  assert.ok(r.diag.ok && r.diag.input.sampleCount > 0 && r.diag.input.mel.checksum.length === 8);
+  assert.deepEqual(errors, []); await ctx.close();
+});
+test('sound diagnostics: if the browser refuses the clipboard, the manual-copy fallback holds the complete report including the tables', async () => {
+  const ctx = await browser.newContext(); const { page, errors } = await newPage(ctx, { recognizer: 'short', source: talkSrc, yamnet: 'speech' });
+  await runWith(page, talkSrc, { yamnet: true });
+  await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async () => { throw new Error('denied'); } } }));
+  await page.click('#btnCopy'); await page.waitForFunction(() => /Select all and copy manually/.test(document.querySelector('#btnCopy').textContent));
+  const box = await page.inputValue('#report'); assert.match(box, /TOP 10 PER WINDOW/); assert.match(box, /^ClipGen AI highlights report/); assert.deepEqual(errors, []); await ctx.close();
+});
+test('sound diagnostics: not used / failed model → no diagnostics lines and Copy report adds nothing', async () => {
+  let ctx = await browser.newContext(); let { page, errors } = await newPage(ctx, { recognizer: 'hallucinate', source: ambientSrc, yamnet: 'speech' });
+  await runWith(page, ambientSrc);                                         // model not ticked
+  let rep = await page.inputValue('#report'); assert.ok(!/SOUND DIAGNOSTICS|DIAG /.test(rep)); assert.equal(await copyOf(page), rep); assert.deepEqual(errors, []); await ctx.close();
+  ctx = await browser.newContext(); ({ page, errors } = await newPage(ctx, { recognizer: 'short', source: talkSrc, yamnet: 'fail' }));
+  await runWith(page, talkSrc, { yamnet: true });                          // download fails
+  rep = await page.inputValue('#report'); assert.ok(!/SOUND DIAGNOSTICS|DIAG /.test(rep)); assert.match(rep, /REQUESTED BUT FAILED/); assert.equal(await copyOf(page), rep); assert.deepEqual(errors, []); await ctx.close();
+});
+test('sound diagnostics: invalid score values (NaN / Infinity) from the model are counted in the report and the run still finishes without errors', async () => {
+  const ctx = await browser.newContext(); const { page, errors } = await newPage(ctx, { recognizer: 'short', source: talkSrc, yamnet: 'nan' });
+  await runWith(page, talkSrc, { yamnet: true });
+  const rep = await page.inputValue('#report'); assert.match(rep, /VERDICT: /); assert.match(rep, /invalid scores [1-9]\d* non-finite, 0 outside 0\.\.1 · PROBLEMS: [1-9]\d* non-finite score value\(s\)/);
+  const copied = await copyOf(page); assert.ok(!/NaN|Infinity/.test(copied.split('===== SOUND MODEL DIAGNOSTICS')[1].split('\n').filter((l) => /^w\d{3} /.test(l)).join('\n')), 'invalid values never appear as predictions');
   assert.deepEqual(errors, []); await ctx.close();
 });
 test('sound model: tapping Cancel on the download question → NOTHING is downloaded, the box is un-ticked, consent is not remembered, the page continues with the simple check', async () => {
