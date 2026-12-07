@@ -4,21 +4,34 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0b0d14">
-<title>ClipGen AI · Find highlights</title>
+<title>ClipGen AI · Make Shorts</title>
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
 <main>
-  <h1>ClipGen AI · Find highlights</h1>
-  <p class="sub">Phase 1. Your video → on-device speech recognition, loudness and scene changes → a few strong highlight moments (or “no strong highlights found”) you can preview and export as 9:16 captioned MP4s. Nothing is uploaded.</p>
+  <h1>ClipGen AI · Make Shorts</h1>
+  <p class="sub">Choose a video file, tap <b>MAKE SHORTS</b>. The page listens to the speech on this phone, picks the best complete moments, and makes vertical 9:16 videos with the words burned in as captions. If nothing good is found it says so and makes nothing. Nothing is uploaded.</p>
 
   <div id="crashBanner" class="banner bad hidden"></div>
 
   <section class="card">
-    <h2>1 · Choose your video</h2>
+    <h2>1 · Choose your video, then tap MAKE SHORTS</h2>
     <label for="file">Video with speech</label>
     <input id="file" type="file" accept="video/*,.mp4,.mov,.m4v,.mkv,.webm">
-    <p class="note" id="fileInfo">Tap “Choose Files” (not “Photo Library”) so Safari gets your original file.</p>
+    <p class="note" id="fileInfo">Tap “Choose Files” (not “Photo Library”) so Safari gets your original file. This page works from a video file on your phone; it cannot fetch a video from a web link.</p>
+    <div class="make" id="makeBox">
+      <label>How many Shorts</label>
+      <div><label class="radio"><input type="radio" name="mkCount" value="3" checked> 3</label><label class="radio"><input type="radio" name="mkCount" value="5"> 5</label></div>
+      <label for="mkSpan">Part of the video to use</label>
+      <select id="mkSpan"><option value="60">First 1 minute</option><option value="180" selected>First 3 minutes</option><option value="300">First 5 minutes</option><option value="600">First 10 minutes</option></select>
+      <p class="note">Speech recognition is the slow part, so longer takes longer. How fast it is on your phone has not been measured yet. For another start time or an exact length, open “Advanced settings”.</p>
+      <label class="radio" style="display:block;margin:8px 0"><input type="checkbox" id="mkReview"> Let me review the moments before the videos are made</label>
+      <button id="btnMake" class="btn big" disabled>✨ MAKE SHORTS</button>
+      <button id="btnCancel" class="btn danger hidden">■ Cancel</button>
+      <div id="mkProg" class="mkprog hidden"><div class="plabel"><span id="mkLabel"></span><span id="mkPct"></span></div><div class="bar"><i id="mkFill"></i></div></div>
+      <p class="note">Only moments that pass the quality checks are made: you may get fewer Shorts than you asked for, or none, and weaker moments are never made for you. Keep this tab open and the screen on while it works. The first run downloads the speech model and video engine; they are cached afterwards.</p>
+    </div>
+    <details id="advanced"><summary>Advanced settings · Find highlights only (no videos made)</summary>
     <div class="row">
       <div><label for="startSec">Start at (seconds)</label><input id="startSec" type="number" min="0" step="1" value="0" inputmode="numeric"></div>
       <div><label for="lenSec">Analyse how many seconds</label><input id="lenSec" type="number" min="5" max="600" step="1" value="60" inputmode="numeric"></div>
@@ -42,8 +55,8 @@
     <label for="model">Speech model</label>
     <select id="model"></select>
     <button id="btnRun" class="btn" disabled>▶ Find highlights</button>
-    <button id="btnCancel" class="btn danger hidden">■ Cancel</button>
     <p class="note">The speech model and video engine download on first use and are cached (the same ones as the speech-caption test). Keep this tab open and the screen on.</p>
+    </details>
   </section>
 
   <section class="card">
@@ -54,7 +67,7 @@
   </section>
 
   <section class="card hidden" id="resultCard">
-    <h2>3 · Highlights</h2>
+    <h2 id="resultTitle">3 · Highlights</h2>
     <div id="verdict" class="banner"></div>
     <canvas id="wave" width="640" height="70"></canvas>
     <p class="note">Loudness over the analysed part. Coloured bands are the suggested clips.</p>
@@ -66,6 +79,7 @@
       <button id="btnSelAll" class="btn small" type="button">Select all</button><button id="btnSelNone" class="btn small" type="button">Select none</button>
       <button id="btnExport" class="btn" type="button" disabled>⬇ Export selected clips</button>
       <button id="btnExportCancel" class="btn danger hidden" type="button">■ Cancel export</button>
+      <button id="btnShareAll" class="btn small hidden" type="button">Share / Save all finished videos …</button>
       <p class="note" id="exportNote"></p>
       <p class="note">Saving on iPhone: “Download MP4” puts the file in Files → Downloads. “Share / Save …” (shown only when your browser supports it) opens the share sheet, which normally offers “Save Video” for Photos and “Save to Files”. Neither has been confirmed on a real iPhone yet — your report below tells me.</p>
     </div>

@@ -176,6 +176,7 @@ async function newPage(ctx, { recognizer, source, yamnet = null }) {
     }
   }, { useRecognizer: recognizer, fixture: recognizer === 'report' ? REAL_WORDS : FIXTURE, planFps: PLAN_FPS, planStarts: PLAN.map((p) => p.s), yam: yamnet, yamLabels: standInLabels() });
   await page.goto(base + 'index.html');
+  await page.evaluate(() => { const d = document.querySelector('#advanced'); if (d) d.open = true; });      // the old controls now live under “Advanced settings”; the tests drive them directly
   return { page, errors };
 }
 async function runIt(page, file, set) {

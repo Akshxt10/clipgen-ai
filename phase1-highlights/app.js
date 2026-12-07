@@ -26,9 +26,10 @@ import { logMel, patchCount, patchBatch } from './yamnet-frontend.js';
 import { analyseScores, mergeSound, groupLine } from './sound-evidence.js';
 import { buildDiagnostics, diagSummaryLines, diagDetailText } from './yamnet-diagnostics.js';
 import { planChunks, checkpointKey, transcribeChunked } from './asr-chunks.js';
+import { MAKE, pickShorts, overallProgress, analysisLength } from './shorts.js';
 import { clipWindow, buildClipCaptions, exportArgs, parseProbe, judgeOutput, progressFromLog, safeFileName, runExportQueue, captionVisibility, BAND, VF_BASE, OUT_W, OUT_H } from './export.js';
 
-const VERSION = 'highlights-v5-diag1';
+const VERSION = 'highlights-v6-makeshorts';
 const CONSENT_KEY = 'clipgen-yamnet-consent';
 const FLAG_KEY = 'clipgen-highlights-run';
 const CKPT_KEY = 'clipgen-highlights-ckpt';
@@ -72,13 +73,41 @@ function setStep(id, status, note) {
   li.querySelector('.ic').textContent = { run: '●', ok: '✓', warn: '!', fail: '✕' }[status] || '○';
   if (note !== undefined) li.querySelector('.d').textContent = note;
 }
-function paint() {
-  if (!run) return;
+function analysisFraction() {
+  if (!run) return 0;
   let done = 0;
   for (const s of STEPS) { if (run.steps[s[0]] === 'done') done += s[2]; else if (s[0] === run.current) done += s[2] * clamp(run.frac || 0, 0, 0.98); }
-  $('#pfill').style.width = clamp((done / TOTAL_W) * 100, 0, 100).toFixed(1) + '%';
+  return clamp(done / TOTAL_W, 0, 1);
+}
+function paint() {
+  if (!run) return;
+  $('#pfill').style.width = (analysisFraction() * 100).toFixed(1) + '%';
   $('#plabel').textContent = run.label || '';
   $('#pelapsed').textContent = run.t0 ? sec(performance.now() - run.t0) : '';
+  paintMake();
+}
+/* MAKE SHORTS: one progress bar over "analyse" (first 60 %) and "make the videos" (last 40 %), shown next to the big button */
+function makeItems() { return run && run.make && run.exp ? run.make.picked.map((c) => run.exp.items[c.id]).filter(Boolean) : []; }
+function paintMake() {
+  const box = $('#mkProg'); if (!box || !run || !run.opts || !run.opts.make) return;
+  box.classList.remove('hidden');
+  let frac, label;
+  const items = makeItems(), n = items.length, done = items.filter((it) => it.state === 'done').length, failed = items.filter((it) => it.state === 'failed').length;
+  if (st.running) { frac = overallProgress({ phase: 'analysis', analysisFrac: analysisFraction() }); label = 'Step 1 of 2 · ' + (run.label || 'working …'); }
+  else if (run.ok === false) { frac = overallProgress({ phase: 'analysis', analysisFrac: analysisFraction() }); label = run.cancelled ? 'Cancelled before any Short was made.' : 'Stopped before any Short was made. See the message below; tap MAKE SHORTS to try again (finished speech parts are reused).'; }
+  else if (!n) { frac = 1; label = 'Finished: no Shorts were made. The reason is shown below.'; }
+  else {
+    const fr = items.map((it) => (it.state === 'done' ? 1 : it.state === 'working' || it.state === 'queued' ? it.frac || 0 : 0));
+    if (st.exporting) {
+      frac = overallProgress({ phase: 'export', fracs: fr });
+      const w = items.findIndex((it) => it.state === 'working');
+      label = 'Step 2 of 2 · ' + (w >= 0 ? (items[w].label || 'making Short ' + (w + 1) + ' of ' + n) : 'making the Shorts …') + ' · ' + done + ' of ' + n + ' ready';
+    } else if (run.make.reviewing && !done && !failed) { frac = overallProgress({ phase: 'export', fracs: fr }); label = 'Step 1 of 2 finished. Review the moments below, then tap “Make the Shorts”.'; }
+    else if (done === n) { frac = 1; label = 'Done: ' + done + ' of ' + n + ' Short(s) ready. Download or share them below.'; }
+    else { frac = overallProgress({ phase: 'export', fracs: fr }); label = done + ' of ' + n + ' Short(s) ready' + (failed ? ', ' + failed + ' failed' : '') + '. Tap “Retry the remaining Shorts” — the finished ones are kept.'; }
+  }
+  $('#mkFill').style.width = (clamp(frac, 0, 1) * 100).toFixed(1) + '%';
+  $('#mkLabel').textContent = label; $('#mkPct').textContent = Math.round(clamp(frac, 0, 1) * 100) + '%';
 }
 function addLog(line) {
   const el = $('#log'); if (!el) return;
@@ -425,7 +454,7 @@ function drawWave() {
     ctx.fillRect(x, H - h, 1, h);
   }
 }
-function renderClips() {
+function renderClips(only) {
   const cols = ['#8b7bff', '#2fd4f0', '#38d39f', '#ffc857', '#ff8fb1', '#9ad0ff'];
   const loudOnly = run.analysis && run.analysis.mode !== 'transcript';
   const heads = {
@@ -435,8 +464,10 @@ function renderClips() {
     weak: '<h3>Weaker candidates (not recommended)</h3><p class="note">Some evidence, but each failed a quality check (see its ⚠ notes). They are listed only so you can judge for yourself, and are not ticked for export.</p>'
   };
   let lastTier = null;
+  const mk = !!only, mkHead = run.make && run.make.source === 'coherent' ? 'Your Shorts (best coherent segments, not highlights)' : 'Your Shorts';
   $('#clips').innerHTML = run.all.map((c, k) => {
-    const head = c.tier !== lastTier ? heads[c.tier] || '' : ''; lastTier = c.tier;
+    if (mk && !only.has(k)) return '';
+    const head = mk ? (lastTier === null ? '<h3>' + mkHead + '</h3><p class="note">' + esc((run.make.notes || []).join(' ')) + (run.opts.review ? ' Untick a moment to leave it out.' : '') + ' “Preview” plays the moment from your video; the finished vertical video appears under it.</p>' : '') : (c.tier !== lastTier ? heads[c.tier] || '' : ''); lastTier = c.tier;
     const weak = c.tier === 'weak', coh = c.tier === 'coherent';
     return head +
     '<div class="clip' + (weak ? ' weakclip' : '') + (coh ? ' cohclip' : '') + '" style="border-left:4px solid ' + (weak ? '#7a809a' : cols[k % cols.length]) + '">' +
@@ -496,7 +527,9 @@ function showResult(ok, errMsg) {
   const v = verdictFor(ok, errMsg);
   banner($('#verdict'), v.kind, v.title, v.body);
   $('#vid').classList.add('hidden');
-  if (ok && run.all.length) { drawWave(); renderClips(); $('#wave').classList.remove('hidden'); }
+  $('#resultTitle').textContent = run.opts.make ? '3 · Your Shorts' : '3 · Highlights';
+  if (ok && run.opts.make) pickMake(); else run.make = null;
+  if (ok && run.all.length) { drawWave(); renderClips(run.make && run.make.only); $('#wave').classList.remove('hidden'); }
   else { $('#clips').innerHTML = ''; $('#wave').classList.add('hidden'); $('#exportBar').classList.add('hidden'); $('#exportCheck').classList.add('hidden'); }
   const m = [];
   const row = (k, val) => m.push('<tr><td>' + esc(k) + '</td><td>' + esc(val) + '</td></tr>');
@@ -517,6 +550,7 @@ function buildReport(ok, errMsg) {
   const r = run.rec, L = [];
   L.push('ClipGen AI highlights report · ' + VERSION);
   L.push('When: ' + new Date().toISOString() + ' · model: ' + run.opts.model + ' · start ' + run.opts.start + ' s · analysed ' + run.opts.len + ' s · clips ' + run.opts.numClips + ' · length ' + run.opts.minLen + '–' + run.opts.maxLen + ' s · ' + run.opts.intensity);
+  if (run.opts.make) L.push('MODE: MAKE SHORTS · wanted ' + run.opts.numClips + ' · review before making: ' + (run.opts.review ? 'yes' : 'no') + ' · only strong highlights (or, if there are none, vetted coherent segments) are made; weaker candidates and loudness-only guesses never');
   L.push('VERDICT: ' + (ok ? verdictFor(true).title : 'NOT FINISHED — ' + (errMsg || '').split('\n')[0]));
   if (r.env) L.push('DEVICE: ' + (r.env.iosVersion ? 'iOS ' + r.env.iosVersion : 'non-iOS') + ' · cores ' + r.env.cores + ' · screen ' + r.env.screen);
   if (r.source) L.push('SOURCE: ' + r.source.name + ' · ' + r.source.sizeMB + ' MB · duration ' + r.source.durationSec + ' s · ' + r.source.how);
@@ -551,6 +585,11 @@ function buildReport(ok, errMsg) {
   if (run.analysis && run.analysis.stats.coherent) L.push('COHERENT SEGMENTS (fallback, not highlights): ' + JSON.stringify(run.analysis.stats.coherent) + (run.analysis.stats.coherentWhy ? ' WHY NONE: ' + run.analysis.stats.coherentWhy.join(' | ') : ''));
   if (run.shortfall) L.push('SHORTFALL: asked ' + run.shortfall.asked + ', ' + run.shortfall.found + ' met the quality bar, ' + run.shortfall.weak + ' weaker candidate(s) listed separately; the list was not padded');
   if (run.all) for (const c of run.all) L.push((c.tier === 'weak' ? 'WEAKER CLIP #' : c.tier === 'coherent' ? 'COHERENT SEGMENT (' + c.confidence + ' confidence) #' : c.tier === 'loudness-only' ? 'LOUDNESS-ONLY GUESS #' : 'STRONG CLIP #') + c.rank + ' ' + c.start.toFixed(1) + '–' + c.end.toFixed(1) + ' s (video ' + clock(c.start + run.opts.start) + '–' + clock(c.end + run.opts.start) + ') score ' + c.score + (c.confidenceWhy && c.confidenceWhy.length ? ' confidence-because: ' + c.confidenceWhy.join('; ') : '') + ' [' + c.categories.join(', ') + '] FULL TEXT: “' + (c.transcript || '') + '” reasons: ' + c.reasons.join(' | ') + (c.caveats && c.caveats.length ? ' CAVEATS: ' + c.caveats.join(' | ') : '') + ' reliability=' + (c.signals.reliability !== undefined ? c.signals.reliability : 'n/a'));
+  if (run.make) {
+    const mk = run.make;
+    L.push('SHORTS SELECTION: source ' + mk.source + ' · picked ' + mk.picked.length + ' of ' + mk.want + ' wanted [' + mk.picked.map((c) => c.id + ' #' + c.rank + ' ' + c.start.toFixed(1) + '–' + c.end.toFixed(1) + ' s').join(', ') + ']' + (mk.notes.length ? ' · ' + mk.notes.join(' ') : ''));
+    const its = makeItems(); if (its.length) L.push('SHORTS RESULT: ' + its.filter((it) => it.state === 'done').length + ' of ' + its.length + ' made · failed ' + its.filter((it) => it.state === 'failed').length + ' · share-all: ' + ((run.exp && run.exp.shareAll) || 'not used'));
+  }
   if (run.exp) {
     const rows = run.all.map((c) => [c, run.exp.items[c.id]]).filter(([, it]) => it.state !== 'idle');
     if (rows.length) {
@@ -596,7 +635,10 @@ function syncExportUi() {
   if (!run || !run.exp) return;
   const todo = pickedIndexes().filter((k) => run.exp.items[run.all[k].id].state !== 'done');
   const b = $('#btnExport');
-  b.textContent = '⬇ Export selected clips' + (todo.length ? ' (' + todo.length + ')' : '');
+  const mkMode = !!(run.opts && run.opts.make && run.make && run.make.only), retry = mkMode && makeItems().some((it) => ['failed', 'cancelled', 'skipped'].includes(it.state));
+  b.textContent = mkMode ? (retry ? '⟳ Retry the remaining Shorts' : '▶ Make the Shorts') + (todo.length ? ' (' + todo.length + ')' : '') : '⬇ Export selected clips' + (todo.length ? ' (' + todo.length + ')' : '');
+  $('#btnSelAll').classList.toggle('hidden', mkMode); $('#btnSelNone').classList.toggle('hidden', mkMode);
+  { const files = doneFiles(), sa = $('#btnShareAll'); if (sa) sa.classList.toggle('hidden', !(mkMode && !st.exporting && files.length >= 2 && canShareMany(files))); }
   b.disabled = st.exporting || st.running || !todo.length;
   b.classList.toggle('hidden', st.exporting);
   $('#btnExportCancel').classList.toggle('hidden', !st.exporting);
@@ -625,6 +667,14 @@ function paintItem(c) {
   }
   el.innerHTML = h;
   el.querySelectorAll('[data-share]').forEach((b) => b.addEventListener('click', () => shareClip(Number(b.dataset.share))));
+  paintMake();
+}
+function doneFiles() { return run && run.exp ? run.all.filter((c) => run.exp.items[c.id].state === 'done').map((c) => new File([run.exp.items[c.id].blob], run.exp.items[c.id].name, { type: 'video/mp4' })) : []; }
+function canShareMany(files) { try { return !!(navigator.share && navigator.canShare && navigator.canShare({ files })); } catch (_) { return false; } }
+async function shareAll() {
+  const files = doneFiles(), note = $('#exportNote');
+  try { await navigator.share({ files, title: 'ClipGen Shorts' }); note.textContent = 'The share sheet was opened with ' + files.length + ' video(s). Choose “Save Video” or “Save to Files” in it.'; if (run.exp) run.exp.shareAll = 'opened'; }
+  catch (e) { if (e && e.name === 'AbortError') note.textContent = 'Share sheet closed without saving.'; else note.textContent = 'The share sheet could not open (' + msg(e) + '). Use “Download MP4” on each Short instead.'; if (run.exp) run.exp.shareAll = e && e.name === 'AbortError' ? 'closed' : 'failed: ' + msg(e); }
 }
 function canShareFiles(it) {
   try { return !!(navigator.share && navigator.canShare && navigator.canShare({ files: [new File([it.blob], it.name, { type: 'video/mp4' })] })); } catch (_) { return false; }
@@ -773,8 +823,9 @@ async function startExport() {
   picks.forEach(paintItem);
   patchFlag({ step: 'export', version: VERSION, model: run.opts.model, start: run.opts.start, len: run.opts.len, file: { name: run.opts.file.name, size: run.opts.file.size }, chunk: null, exp: { k: 0, n: picks.length }, hiddenCount: 0, hiddenMs: 0, hiddenNow: false, hiddenSince: null, unloaded: false });
   try { if ('wakeLock' in navigator) exp.wake = await navigator.wakeLock.request('screen'); } catch (_) { /* optional */ }
+  if (run.opts.make) { $('#btnMake').classList.add('hidden'); $('#btnRun').classList.add('hidden'); $('#btnCancel').classList.remove('hidden'); if (run.make) run.make.reviewing = false; }
   syncExportUi();
-  $('#exportNote').textContent = 'Exporting ' + picks.length + ' clip(s), one at a time. Keep Safari open on this page with the screen on.';
+  $('#exportNote').textContent = (run.opts.make ? 'Making ' : 'Exporting ') + picks.length + (run.opts.make ? ' Short(s)' : ' clip(s)') + ', one at a time. Keep Safari open on this page with the screen on.';
   let res;
   try {
     res = await runExportQueue({
@@ -797,10 +848,24 @@ async function startExport() {
   try { if (exp.wake) exp.wake.release(); } catch (_) { /* ignore */ }
   try { if (run.wake) run.wake.release(); } catch (_) { /* ignore */ }
   st.exporting = false; st.xEngine = null;
+  if (run.opts.make) { $('#btnMake').classList.remove('hidden'); $('#btnRun').classList.remove('hidden'); $('#btnCancel').classList.add('hidden'); }
   const f = exp.finished;
   $('#exportNote').textContent = f.done + ' of ' + picks.length + ' clip(s) exported' + (f.failed ? ', ' + f.failed + ' failed (see the card)' : '') + (f.cancelled ? ', ' + f.cancelled + ' cancelled' : '') + (f.skipped ? ', ' + f.skipped + ' not tried' : '') + '.' + (f.done ? ' Use “Download MP4” on each clip.' : '');
   syncExportUi();
   buildReport(run.ok, run.err);
+  paintMake();
+}
+function pickMake() {
+  const res = pickShorts({ mode: run.analysis.mode, clips: run.clips, coherent: run.coherent, check: run.check, want: run.opts.numClips });
+  const idx = new Map(run.all.map((c, k) => [c.id, k]));
+  run.make = Object.assign({}, res, { only: res.picked.length ? new Set(res.picked.map((c) => idx.get(c.id))) : null, reviewing: false });
+}
+/* after the analysis: make the chosen Shorts at once, or (if the user asked to review) wait for the tap */
+async function autoMake() {
+  const mk = run && run.make;
+  if (!mk || !mk.picked.length) { paintMake(); return; }
+  if (run.opts.review) { mk.reviewing = true; $('#exportNote').textContent = 'Review the moments, untick any you do not want, then tap “Make the Shorts”.'; syncExportUi(); paintMake(); return; }
+  await startExport();
 }
 function cancelExport() {
   if (!st.exporting || !run || !run.exp) return;
@@ -819,8 +884,9 @@ function cleanup() {
   try { if (st.rec) st.rec.dispose(); } catch (_) { /* ignore */ }
   st.rec = null;
 }
-async function start() {
+async function start(o) {
   if (st.running || st.exporting) return;
+  const make = !!(o && o.make === true);
   const file = $('#file').files[0];
   if (!file) return;
   const num = (id, d, a, b) => { const v = Number($('#' + id).value); return Number.isFinite(v) ? clamp(v, a, b) : d; };
@@ -837,7 +903,8 @@ async function start() {
     numClips: Math.round(num('numClips', 3, 1, 10)), minLen: num('minLen', 10, 5, 120), maxLen: num('maxLen', 30, 8, 180), intensity: $('#intensity').value,
     useScenes: !!($('#useScenes') && $('#useScenes').checked),
     forceAsr: !!($('#forceAsr') && $('#forceAsr').checked),
-    useYamnet
+    useYamnet,
+    make, review: make && !!($('#mkReview') && $('#mkReview').checked)
   };
   revokeExportUrls();                       // clips exported from an earlier analysis are released
   if (st.videoUrl) { try { URL.revokeObjectURL(st.videoUrl); } catch (_) { /* ignore */ } st.videoUrl = null; $('#vid').removeAttribute('src'); }
@@ -848,7 +915,7 @@ async function start() {
   buildSteps();
   $('#log').textContent = '';
   $('#resultCard').classList.add('hidden'); $('#reportCard').classList.add('hidden');
-  $('#btnRun').classList.add('hidden'); $('#btnCancel').classList.remove('hidden');
+  $('#btnRun').classList.add('hidden'); $('#btnMake').classList.add('hidden'); $('#btnCancel').classList.remove('hidden');
   st.timer = setInterval(paint, 400);
   let ok = false, errMsg = '';
   try {
@@ -875,15 +942,28 @@ async function start() {
   cleanup();
   run.pcm = null;                           // the audio is only needed during analysis; free it before any export
   st.running = false;
-  $('#btnRun').classList.remove('hidden'); $('#btnCancel').classList.add('hidden');
+  $('#btnRun').classList.remove('hidden'); $('#btnMake').classList.remove('hidden'); $('#btnCancel').classList.add('hidden');
   refreshYamnetState();
   paint();
   showResult(ok, errMsg);
   try { $('#resultCard').scrollIntoView({ block: 'start', behavior: 'smooth' }); } catch (_) { /* ignore */ }
   try { if (st.engine) st.engine.terminate(); } catch (_) { /* ignore */ }
   st.engine = null;
+  if (ok && run.opts.make) { try { await autoMake(); } catch (e) { run.errors.push({ step: 'make', message: msg(e) }); $('#exportNote').textContent = 'The Shorts could not be started: ' + msg(e); } }
+}
+/* the one-tap button: the settings it controls are written into the normal fields first, so the report and crash recovery see exactly what ran */
+async function startMake() {
+  if (st.running || st.exporting) return;
+  const file = $('#file').files[0]; if (!file) return;
+  const count = Number((document.querySelector('input[name=mkCount]:checked') || {}).value) === 5 ? 5 : MAKE.defaultCount;
+  $('#numClips').value = String(count);
+  const startSec = Number($('#startSec').value);
+  const len = analysisLength({ spanSec: Number($('#mkSpan').value), duration: st.videoDuration, start: Number.isFinite(startSec) ? startSec : 0, lenTouched: !!st.lenTouched, typedLen: Number($('#lenSec').value) });
+  $('#lenSec').value = String(len);
+  await start({ make: true });
 }
 function cancel() {
+  if (st.exporting) { cancelExport(); return; }
   if (!run || !st.running) return;
   run.cancelled = true;
   try { if (st.engine) st.engine.terminate(); } catch (_) { /* ignore */ }
@@ -929,10 +1009,10 @@ function showRecovery() {
   else if (f.hiddenCount) lines.push('The page had been in the background ' + f.hiddenCount + '× during the run, and then stopped without warning (Safari most likely ran out of memory).');
   else lines.push('The page was in front and stopped without warning, so Safari most likely ran out of memory. Close other apps and tabs and try again.');
   const ck = ckptStore.load(); const saved = ck && ck.results ? Object.keys(ck.results).length : 0;
-  if (f.step === 'export') lines.push('Clips you had already downloaded are safe in Files. To export again: choose the same video, tap Find highlights (speech is recognized again, about a minute), then export ONE clip at a time and close other apps and tabs first.');
-  else if (f.step === 'scenes') lines.push('Looking at the picture for scene changes was the step that stopped. Untick “Look at the picture for scene changes” and run again: speech and loudness work without it' + (saved ? ', and the ' + saved + ' saved speech part(s) are reused' : '') + '.');
-  else if (saved) lines.push(saved + ' speech part(s) were saved. Choose the same video again with the same settings and tap Find highlights — those parts are reused, so it continues instead of starting over.');
-  else lines.push('Nothing was saved yet. Choose your video again and tap Find highlights.');
+  if (f.step === 'export') lines.push('Clips you had already downloaded are safe in Files. To export again: choose the same video and tap MAKE SHORTS (or Find highlights) — speech is recognized again, about a minute — then close other apps and tabs first.');
+  else if (f.step === 'scenes') lines.push('Looking at the picture for scene changes was the step that stopped. Untick “Look at the picture for scene changes” (under Advanced settings) and run again: speech and loudness work without it' + (saved ? ', and the ' + saved + ' saved speech part(s) are reused' : '') + '.');
+  else if (saved) lines.push(saved + ' speech part(s) were saved. Choose the same video again with the same settings and tap MAKE SHORTS (or Find highlights) — those parts are reused, so it continues instead of starting over.');
+  else lines.push('Nothing was saved yet. Choose your video again and tap MAKE SHORTS (or Find highlights).');
   if (f.start !== undefined && !$('#startSec').value) { /* defaults stay */ }
   const b = $('#crashBanner'); b.classList.remove('hidden');
   banner(b, 'bad', 'The previous run did not finish', lines.join('\n'));
@@ -963,9 +1043,11 @@ function bootYamnetUi() {
 function boot() {
   buildSteps();
   $('#model').innerHTML = Object.entries(MODELS).map(([k, v]) => '<option value="' + k + '"' + (k === 'base.en' ? ' selected' : '') + '>' + esc(v.label) + '</option>').join('');
-  $('#file').addEventListener('change', () => { const f = $('#file').files[0]; $('#btnRun').disabled = !f; if (f) readDuration(f); });
+  $('#file').addEventListener('change', () => { const f = $('#file').files[0]; $('#btnRun').disabled = !f; $('#btnMake').disabled = !f; if (f) readDuration(f); });
   $('#lenSec').addEventListener('input', () => { st.lenTouched = true; });
-  $('#btnRun').addEventListener('click', start);
+  $('#btnRun').addEventListener('click', () => start({}));
+  $('#btnMake').addEventListener('click', startMake);
+  $('#btnShareAll').addEventListener('click', shareAll);
   bootYamnetUi();
   $('#btnCancel').addEventListener('click', cancel);
   $('#vid').addEventListener('timeupdate', () => { const v = $('#vid'); if (stopAt !== null && v.currentTime >= stopAt) { v.pause(); stopAt = null; } });

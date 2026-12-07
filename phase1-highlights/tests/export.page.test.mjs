@@ -113,6 +113,7 @@ async function newPage(ctx, { recognizer = 'fixture', share = false, source = nu
     if (withShare) { navigator.canShare = () => true; navigator.share = async (d) => { window.__shared = { name: d.files[0].name, size: d.files[0].size, type: d.files[0].type }; }; }
   }, { useRecognizer: recognizer, fixture: FIXTURE, withShare: share });
   await page.goto(base + 'index.html');
+  await page.evaluate(() => { const d = document.querySelector('#advanced'); if (d) d.open = true; });      // the old controls now live under “Advanced settings”; the tests drive them directly
   return { page, errors, wd };
 }
 const o_file = (set) => (set && set.file) || src;

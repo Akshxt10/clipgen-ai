@@ -134,6 +134,25 @@ The cause on that phone is NOT confirmed (the sandbox cannot see iPhone memory).
 - Limits: if the phone is short of memory, the smaller model may still be needed; I cannot promise this fixes your phone until you re-test.
   Resume needs the same file re-selected (Safari cannot keep a file across reloads).
 
+## MAKE SHORTS — one tap from a video file to finished vertical Shorts (`shorts.js`, `highlights-v6-makeshorts`)
+
+Choose a video file, pick **3 or 5** Shorts and how much of the video to use (first 1 / 3 / 5 / 10 minutes), tap **✨ MAKE SHORTS**. The page then
+1. analyses the speech on the phone (the same Whisper pipeline and scoring as “Find highlights”, unchanged),
+2. takes the top moments, 3. cuts each as a 720×1280 9:16 MP4 with the recognised words burned in (the same export code, one clip at a time),
+4. shows one overall progress bar plus each Short's own progress, and gives Download MP4, Share / Save per Short and “Share / Save all”.
+
+Rules (`shorts.js`, tested): only **strong highlights** are made; if there are none, the vetted **best coherent segments** (labelled “not highlights”);
+**weaker candidates and loudness-only guesses are never made**; nothing is padded (asked for 5, found 2 → 2); a moment whose own automatic check failed
+is skipped; no usable transcript → no Shorts and nothing invented. Cuts start and end on whole sentences because the analyser only accepts such moments.
+“Let me review the moments first” stops after the analysis so the moments can be previewed and unticked. A failed Short shows its error; **Retry** makes only
+the missing ones (speech is not recognised again). The big Cancel button keeps finished Shorts.
+
+A pasted link is **not** treated as a media file: the page works from a video file on the phone. There are no ownership or permission questions.
+The old controls (start time, exact length, pickiness, scene changes, sound model, “Find highlights only”) are under **Advanced settings**.
+
+NOT verified on a real iPhone: the whole flow, the time it takes for 3, 5 or 10 minutes of video, Safari's download and share sheet for the finished files,
+and caption accuracy on real speech. The tests use stand-ins (native FFmpeg, fixture words) and prove the page wiring, the selection rules and the output files.
+
 ## Honest limits
 - Scores are **heuristics**, not human judgement. The automatic checks prove the clips are well-formed, not that they are good.
   Whether they are good highlights is your call (the page asks).

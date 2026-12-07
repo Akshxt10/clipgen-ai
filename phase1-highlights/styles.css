@@ -50,3 +50,8 @@ video.xvid{max-height:50vh;margin:8px 0}
 
 .weakclip{opacity:.82}
 #clips h3{margin:14px 0 4px}
+
+.make{border:1px solid var(--line);border-radius:12px;padding:12px;margin:12px 0;background:#0e1120}
+.btn.big{font-size:18px;padding:18px}
+.mkprog{margin-top:12px}
+details#advanced{margin-top:12px}details#advanced>summary{cursor:pointer;color:var(--mute);font-size:15px;padding:8px 0}
