@@ -197,3 +197,17 @@ If Safari kills the tab during export, the next load says which clip it was. Lim
 Tests: `tests/export.test.mjs` (maths, the Phase 0 filter/encoder drift guard, queue logic, and NATIVE ffmpeg/libass + OCR proving exact start/end by picture and audio, 720×1280 H.264/AAC, caption times on the clip clock, no captions outside)
 and `tests/export.page.test.mjs` (the real page in Chromium: select, export, real MP4 files, download link bytes, sequential engines, cancel, failure + retry, no-words clip, share stub, crash message).
 Stand-ins: native ffmpeg instead of FFmpeg.wasm, fixture words instead of Whisper. They do not prove behaviour on an iPhone.
+
+## YouTube link (recognised and previewed, never fetched)
+
+The page has a YouTube link box. It validates the link (`youtube.js`: watch, youtu.be, shorts, live, embed; start time; playlist, channel, clip and non-YouTube links are refused with a reason), shows the video ID, offers a **Preview** inside YouTube's own player (`youtube-nocookie.com/embed/ID`, playback only, loaded only when tapped) and an "Open on YouTube" link, then sends the person to the video-file chooser. MAKE SHORTS is unchanged and still works only from a file. The report gets one line: `YOUTUBE LINK: video ID … · reference only: nothing was fetched from YouTube`.
+
+**Why a link is not a source** (YouTube's own documentation, checked December 2026):
+- The IFrame Player only plays; the page never receives the picture or sound.
+- The Data API returns metadata only and needs a Google Cloud API key.
+- `captions.download` needs OAuth permission to edit that video's captions (the owner) and returns text.
+- Downloading, caching or storing YouTube audio/video through any other technology, scraping and undocumented endpoints are prohibited by the YouTube API Services Developer Policies (III.E.1, III.E.6, III.D.7, III.I.7, III.I.14). A free server that fetched the video would be exactly that, so none is built.
+
+`youtube.js` makes no network request (a test fails if it ever uses fetch or a downloader/undocumented endpoint). The only new outside request is the Preview iframe, and only after a tap.
+
+**Not yet verified on a real iPhone:** the Preview player playing in Safari (embed referrer rules), the "Choose the video file" button opening the Files picker, pasting from the Share sheet text, layout of the link box.

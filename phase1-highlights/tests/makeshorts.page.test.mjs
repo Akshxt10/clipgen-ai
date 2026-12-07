@@ -265,12 +265,100 @@ test('MAKE SHORTS: "Share / Save all" appears only when the browser can share fi
   assert.deepEqual(errors, []); await ctx.close();
 });
 
-test('MAKE SHORTS: the page asks no ownership or permission questions, is file-based (no link field), and keeps the old controls under Advanced', async () => {
+test('MAKE SHORTS: the page asks no ownership or permission questions, says a web link cannot be fetched, and keeps the old controls under Advanced', async () => {
   const html = await (await fetch(base + 'index.html')).text();
   assert.ok(!/<details id="advanced"[^>]* open/.test(html), 'Advanced settings are closed by default'); assert.match(html, /id="btnMake"/); assert.match(html, /cannot fetch a video from a web link/);
-  assert.ok(!/type="url"|name="url"|placeholder="[^"]*(youtube|https?:)/i.test(html), 'no field that pretends a pasted link is a media file');
   assert.ok(!/do you own|i own|have permission|confirm (that )?you|rights to/i.test(html), 'no ownership / permission wording');
   assert.match(html, /id="btnRun"/); assert.match(html, /id="numClips"/); assert.match(html, /id="useYamnet"/);
+});
+
+// ---- YOUTUBE LINK tests ----
+const YID = 'dQw4w9WgXcQ';
+// blob: URLs are the page's own in-memory files, not network, so only http(s)/ws(s) requests to other hosts count
+const extHosts = (page) => { const seen = []; page.on('request', (r) => { try { const u = new URL(r.url()); if (/^(https?|wss?):$/.test(u.protocol) && u.hostname !== '127.0.0.1') seen.push(u.hostname + u.pathname); } catch (_) { /* data: etc. */ } }); return seen; };
+const paste = async (page, text) => { await page.fill('#ytUrl', text); };
+
+test('YOUTUBE LINK: a valid link is recognised, explained honestly, and makes no request to YouTube or anyone else', async () => {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const { page, errors } = await newPage(ctx, { source: speechySrc }); const dialogs = noDialogs(page); const ext = extHosts(page);
+  assert.equal(await page.isVisible('#ytPanel'), false, 'nothing shown before a link is pasted');
+  await paste(page, 'Great talk!\nhttps://youtu.be/' + YID + '?t=95&si=abc');
+  assert.equal(await page.isVisible('#ytPanel'), true);
+  assert.match(await page.textContent('#ytStatus'), /Link recognised/); assert.match(await page.textContent('#ytIdText'), new RegExp(YID)); assert.match(await page.textContent('#ytMeta'), /starts at 1:35/);
+  const detail = await page.textContent('#ytDetail'); assert.match(detail, /cannot make Shorts straight from the link/); assert.match(detail, /Choose the video as a file/);
+  assert.equal(await page.getAttribute('#ytOpen', 'href'), 'https://www.youtube.com/watch?v=' + YID + '&t=95s'); assert.equal(await page.getAttribute('#ytOpen', 'rel'), 'noopener noreferrer');
+  assert.match(await page.textContent('#ytWhy'), /Downloading the video from YouTube/); assert.match(await page.textContent('#ytWhy'), /not allow/);
+  assert.equal(await page.locator('#ytEmbed iframe').count(), 0, 'no player is loaded until Preview is tapped'); assert.equal(await page.isDisabled('#btnMake'), true, 'a link alone never enables MAKE SHORTS');
+  assert.equal(await page.isDisabled('#btnRun'), true);
+  assert.deepEqual(ext, [], 'no network request leaves the page just because a link was pasted: ' + JSON.stringify(ext));
+  assert.deepEqual(dialogs, [], 'no pop-ups'); assert.deepEqual(errors, []); await ctx.close();
+});
+
+test('YOUTUBE LINK: unsupported links are explained in red, show no panel, and never block the file route', async () => {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const { page, errors } = await newPage(ctx, { source: speechySrc }); const dialogs = noDialogs(page);
+  const cases = [['https://www.youtube.com/playlist?list=PL1', /playlist/i], ['https://www.youtube.com/@creator', /channel/i], ['https://vimeo.com/123', /Only YouTube/i], ['hello there', /does not look like a link/i], ['https://www.youtube.com/watch?v=short', /not valid/i], ['https://youtube.com.evil.com/watch?v=' + YID, /Only YouTube/i]];
+  for (const [text, re] of cases) {
+    await paste(page, text);
+    assert.equal(await page.isVisible('#ytPanel'), false, text); const m = await page.textContent('#ytStatus'); assert.match(m, re, text);
+    assert.ok((await page.getAttribute('#ytStatus', 'class')).includes('bad-t'), 'shown as a problem: ' + text); assert.equal(await page.evaluate(() => window.__highlightsTest.run === null || true), true);
+  }
+  await page.click('#ytClear'); assert.equal(await page.inputValue('#ytUrl'), ''); assert.equal(await page.isVisible('#ytStatus'), false, 'cleared');
+  await page.setInputFiles('#file', speechySrc); assert.equal(await page.isDisabled('#btnMake'), false, 'the video file route works whatever the link box says');
+  assert.deepEqual(dialogs, []); assert.deepEqual(errors, []); await ctx.close();
+});
+
+test('YOUTUBE LINK: Preview loads only YouTube\'s own player (youtube-nocookie embed of that ID), only on tap, and closes again', async () => {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const { page, errors } = await newPage(ctx, { source: speechySrc });
+  const embedReq = []; await page.route('**://www.youtube-nocookie.com/**', (r) => { embedReq.push(r.request().url()); r.abort(); });
+  await paste(page, 'https://www.youtube.com/watch?v=' + YID + '&t=30s&list=PLx');
+  assert.match(await page.textContent('#ytMeta'), /playlist part ignored/);
+  await page.click('#ytPreviewBtn');
+  assert.equal(await page.locator('#ytEmbed iframe').count(), 1);
+  const f = await page.evaluate(() => { const i = document.querySelector('#ytEmbed iframe'); return { src: i.src, title: i.title, ref: i.referrerPolicy }; });
+  assert.equal(f.src, 'https://www.youtube-nocookie.com/embed/' + YID + '?playsinline=1&rel=0&start=30'); assert.match(f.title, /playback only/); assert.equal(f.ref, 'strict-origin-when-cross-origin');
+  assert.match(await page.textContent('#ytPreviewBtn'), /Close preview/);
+  await page.waitForTimeout(300); assert.ok(embedReq.length >= 1 && embedReq.every((u) => u.startsWith('https://www.youtube-nocookie.com/embed/' + YID)), JSON.stringify(embedReq));
+  await page.click('#ytPreviewBtn'); assert.equal(await page.locator('#ytEmbed iframe').count(), 0); assert.match(await page.textContent('#ytPreviewBtn'), /Preview here/);
+  await page.click('#ytPreviewBtn'); assert.equal(await page.locator('#ytEmbed iframe').count(), 1);
+  await paste(page, 'https://youtu.be/AAAAAAAAAAA'); assert.equal(await page.locator('#ytEmbed iframe').count(), 0, 'changing the link closes the old player');
+  await paste(page, 'nope'); assert.equal(await page.locator('#ytEmbed iframe').count(), 0);
+  assert.deepEqual(errors, []); await ctx.close();
+});
+
+test('YOUTUBE LINK: "Choose the video file" opens the file chooser, and the chosen file is what MAKE SHORTS uses', async () => {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const { page, errors } = await newPage(ctx, { source: speechySrc });
+  await paste(page, 'https://youtu.be/' + YID); assert.equal(await page.isVisible('#ytNext'), false);
+  const [fc] = await Promise.all([page.waitForEvent('filechooser'), page.click('#ytChoose')]);
+  await fc.setFiles(speechySrc);
+  assert.equal(await page.isDisabled('#btnMake'), false); assert.equal(await page.isVisible('#ytNext'), true, 'told what to tap next');
+  await paste(page, ''); assert.equal(await page.isVisible('#ytNext'), false, 'the hint goes away with the link');
+  assert.deepEqual(errors, []); await ctx.close();
+});
+
+test('YOUTUBE LINK → MAKE SHORTS, end to end: link pasted, file chosen, the existing engine makes the Shorts, the report records the link as a reference only', async () => {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const { page, errors } = await newPage(ctx, { source: speechySrc }); const dialogs = noDialogs(page); const ext = extHosts(page);
+  await paste(page, 'https://www.youtube.com/watch?v=' + YID + '&t=12');
+  await chosen(page);
+  await page.click('#btnMake'); await mkWaitResult(page); await mkWaitFinished(page);
+  const it = await mkItems(page); assert.ok(it.length >= 1 && it.every((x) => x.state === 'done' && x.tier === 'strong'), JSON.stringify(it.map((x) => x.state)));
+  for (const x of it) { const f = join(work, 'yt_' + x.id + '.mp4'); writeFileSync(f, await blobBytes(page, x.url)); const v = ffprobe(f).streams.find((s) => s.codec_type === 'video'); assert.equal(v.width, 720); assert.equal(v.height, 1280); assert.ok(x.caps.lines > 0, 'captions burned in'); }
+  const rep = await page.inputValue('#report');
+  assert.match(rep, /highlights-v7-youtubelink/); assert.match(rep, new RegExp('YOUTUBE LINK: video ID ' + YID + ' \\(watch, link starts at 0:12\\)')); assert.match(rep, /nothing was fetched from YouTube/); assert.match(rep, /local file export_test_source|local file speechy\.webm/);
+  assert.match(rep, /SOURCE: speechy\.webm/, 'the processed video is the chosen file'); assert.match(rep, /SHORTS RESULT: \d+ of \d+ made/);
+  assert.deepEqual(ext, [], 'the whole run made no request to YouTube, Google or anyone else: ' + JSON.stringify(ext));
+  assert.deepEqual(dialogs, [], 'no ownership or permission questions'); assert.deepEqual(errors, []); await ctx.close();
+});
+
+test('MAKE SHORTS without any link behaves as before and the report has no YouTube line', async () => {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const { page, errors } = await newPage(ctx, { source: speechySrc });
+  await chosen(page); await page.click('#btnMake'); await mkWaitResult(page); await mkWaitFinished(page);
+  assert.ok(!/YOUTUBE LINK/.test(await page.inputValue('#report'))); assert.equal(await page.isVisible('#ytPanel'), false);
+  assert.deepEqual(errors, []); await ctx.close();
 });
 
 test.after(async () => { await browser.close(); server.close(); });

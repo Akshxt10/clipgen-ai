@@ -55,3 +55,20 @@ video.xvid{max-height:50vh;margin:8px 0}
 .btn.big{font-size:18px;padding:18px}
 .mkprog{margin-top:12px}
 details#advanced{margin-top:12px}details#advanced>summary{cursor:pointer;color:var(--mute);font-size:15px;padding:8px 0}
+
+/* YouTube link box */
+.ytbox{margin:0 0 6px}
+.ytfield{position:relative}
+.ytfield input{width:100%;padding:14px 44px 14px 14px;border-radius:12px;border:1px solid var(--line);background:#0e1120;color:var(--txt);font:inherit;font-size:16px;outline:none}
+.ytfield input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(139,123,255,.25)}
+.ytx{position:absolute;right:6px;top:50%;transform:translateY(-50%);width:34px;height:34px;border:0;border-radius:50%;background:#1d2338;color:var(--mute);font:inherit}
+.ytstatus{margin:8px 0 0;font-size:14px;min-height:0}.ytstatus:empty{display:none}
+.ytpanel{border:1px solid var(--line);border-radius:12px;padding:12px;margin:10px 0 4px;background:#0e1120}
+.ytid{display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:15px}
+.ytchip{font-size:12px;font-weight:700;letter-spacing:.04em;color:#07080d;background:linear-gradient(135deg,#8b7bff,#2fd4f0);border-radius:999px;padding:3px 10px}
+.ytmeta{color:var(--mute);font-size:13px}
+.yttips{margin:6px 0 4px;padding-left:18px;color:var(--mute);font-size:14px}.yttips li{margin:4px 0}
+a.btn{text-decoration:none;text-align:center;color:#07080d}
+a.btn.small{background:#1d2338;color:var(--txt);border:1px solid var(--line)}
+.ytembed{position:relative;width:100%;aspect-ratio:16/9;margin:10px 0 4px;border-radius:10px;overflow:hidden;background:#000}
+.ytembed iframe{position:absolute;inset:0;width:100%;height:100%;border:0}

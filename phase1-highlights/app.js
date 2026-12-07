@@ -27,9 +27,10 @@ import { analyseScores, mergeSound, groupLine } from './sound-evidence.js';
 import { buildDiagnostics, diagSummaryLines, diagDetailText } from './yamnet-diagnostics.js';
 import { planChunks, checkpointKey, transcribeChunked } from './asr-chunks.js';
 import { MAKE, pickShorts, overallProgress, analysisLength } from './shorts.js';
+import { parseYouTubeUrl, resolveSource, reportLine, clockText } from './youtube.js';
 import { clipWindow, buildClipCaptions, exportArgs, parseProbe, judgeOutput, progressFromLog, safeFileName, runExportQueue, captionVisibility, BAND, VF_BASE, OUT_W, OUT_H } from './export.js';
 
-const VERSION = 'highlights-v6-makeshorts';
+const VERSION = 'highlights-v7-youtubelink';
 const CONSENT_KEY = 'clipgen-yamnet-consent';
 const FLAG_KEY = 'clipgen-highlights-run';
 const CKPT_KEY = 'clipgen-highlights-ckpt';
@@ -60,7 +61,7 @@ const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const clock = (s) => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
 
-const st = { engine: null, rec: null, running: false, exporting: false, xEngine: null, urls: [], timer: null, videoDuration: null, videoUrl: null };
+const st = { yt: null, engine: null, rec: null, running: false, exporting: false, xEngine: null, urls: [], timer: null, videoDuration: null, videoUrl: null };
 let run = null;
 
 /* ---------------- UI ---------------- */
@@ -553,6 +554,7 @@ function buildReport(ok, errMsg) {
   if (run.opts.make) L.push('MODE: MAKE SHORTS · wanted ' + run.opts.numClips + ' · review before making: ' + (run.opts.review ? 'yes' : 'no') + ' · only strong highlights (or, if there are none, vetted coherent segments) are made; weaker candidates and loudness-only guesses never');
   L.push('VERDICT: ' + (ok ? verdictFor(true).title : 'NOT FINISHED — ' + (errMsg || '').split('\n')[0]));
   if (r.env) L.push('DEVICE: ' + (r.env.iosVersion ? 'iOS ' + r.env.iosVersion : 'non-iOS') + ' · cores ' + r.env.cores + ' · screen ' + r.env.screen);
+  { const yl = reportLine(run.yt, run.opts && run.opts.file && run.opts.file.name); if (yl) L.push(yl); }
   if (r.source) L.push('SOURCE: ' + r.source.name + ' · ' + r.source.sizeMB + ' MB · duration ' + r.source.durationSec + ' s · ' + r.source.how);
   if (r.audio) L.push('AUDIO: ' + r.audio.seconds + ' s · level ' + r.audio.rmsDb + ' dBFS · extracted in ' + sec(r.audio.ms));
   if (r.loudness) L.push('LOUDNESS: ' + JSON.stringify(r.loudness));
@@ -908,7 +910,7 @@ async function start(o) {
   };
   revokeExportUrls();                       // clips exported from an earlier analysis are released
   if (st.videoUrl) { try { URL.revokeObjectURL(st.videoUrl); } catch (_) { /* ignore */ } st.videoUrl = null; $('#vid').removeAttribute('src'); }
-  run = { opts, rec: { version: VERSION }, steps: {}, timing: {}, errors: [], mem: [], t0: performance.now(), cancelled: false, current: null, frac: 0, label: 'Starting …', clips: [] };
+  run = { opts, rec: { version: VERSION }, steps: {}, timing: {}, errors: [], mem: [], t0: performance.now(), cancelled: false, current: null, frac: 0, label: 'Starting …', clips: [], yt: st.yt };
   st.running = true;
   $('#crashBanner').classList.add('hidden');
   patchFlag({ step: 'env', version: VERSION, model: opts.model, start: opts.start, len: opts.len, file: { name: file.name, size: file.size }, chunk: null, hiddenCount: 0, hiddenMs: 0, hiddenNow: false, hiddenSince: null, unloaded: false });
@@ -1040,10 +1042,49 @@ function bootYamnetUi() {
   if (btn) btn.addEventListener('click', async () => { try { await ((window.__CLIPGEN_TEST__ && window.__CLIPGEN_TEST__.yamnetClear) ? window.__CLIPGEN_TEST__.yamnetClear() : yamnetClear()); } catch (_) { /* ignore */ } try { localStorage.removeItem(CONSENT_KEY); } catch (_) { /* ignore */ } cb.checked = false; refreshYamnetState(); });
   refreshYamnetState();
 }
+/* YOUTUBE LINK: a link is recognised, previewed in YouTube's own player and passed to the report. It is never fetched or processed:
+   YouTube offers no permitted way for a page to read a video's picture and sound (see youtube.js). The video FILE is the source. */
+function closePreview() { const box = $('#ytEmbed'); box.innerHTML = ''; box.classList.add('hidden'); $('#ytPreviewBtn').textContent = '▶ Preview here (playback only)'; }
+function syncLinkNext() { $('#ytNext').classList.toggle('hidden', !(st.yt && $('#file').files[0])); }
+function renderLink() {
+  const text = $('#ytUrl').value, parsed = text.trim() ? parseYouTubeUrl(text) : null;
+  st.yt = parsed && parsed.ok ? parsed : null;
+  $('#ytClear').classList.toggle('hidden', !text);
+  const stat = $('#ytStatus'), panel = $('#ytPanel');
+  closePreview();
+  if (!parsed) { stat.textContent = ''; stat.className = 'ytstatus'; panel.classList.add('hidden'); syncLinkNext(); return; }
+  if (!parsed.ok) { stat.textContent = parsed.message; stat.className = 'ytstatus bad-t'; panel.classList.add('hidden'); syncLinkNext(); return; }
+  const res = resolveSource(parsed);
+  stat.textContent = '✓ ' + res.headline; stat.className = 'ytstatus ok-t';
+  $('#ytIdText').textContent = 'Video ID ' + parsed.id;
+  $('#ytMeta').textContent = ({ watch: 'video link', 'short-link': 'short link', shorts: 'Shorts link', live: 'live link', embed: 'embed link' }[parsed.kind] || 'video link') + (parsed.startSec ? ' · starts at ' + clockText(parsed.startSec) : '') + (parsed.listIgnored ? ' · playlist part ignored' : '');
+  $('#ytDetail').textContent = res.detail;
+  $('#ytTips').innerHTML = res.tips.map((t) => '<li>' + esc(t) + '</li>').join('');
+  $('#ytWhy').innerHTML = res.methods.map((m) => '<li><b>' + esc(m.name) + '</b>: ' + esc(m.why) + '</li>').join('');
+  $('#ytOpen').href = parsed.canonicalUrl;
+  panel.classList.remove('hidden'); syncLinkNext();
+}
+function toggleLinkPreview() {
+  const box = $('#ytEmbed');
+  if (!box.classList.contains('hidden')) { closePreview(); return; }
+  if (!st.yt) return;
+  const f = document.createElement('iframe');
+  f.src = st.yt.embedUrl; f.title = 'YouTube preview (playback only)'; f.allow = 'encrypted-media; picture-in-picture; fullscreen'; f.allowFullscreen = true; f.referrerPolicy = 'strict-origin-when-cross-origin'; f.loading = 'lazy';
+  box.appendChild(f); box.classList.remove('hidden'); $('#ytPreviewBtn').textContent = '■ Close preview';
+}
+function bootLink() {
+  const u = $('#ytUrl');
+  ['input', 'change'].forEach((ev) => u.addEventListener(ev, renderLink));
+  $('#ytClear').addEventListener('click', () => { u.value = ''; renderLink(); u.focus(); });
+  $('#ytPreviewBtn').addEventListener('click', toggleLinkPreview);
+  $('#ytChoose').addEventListener('click', () => { const f = $('#file'); try { f.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch (_) { /* optional */ } f.click(); });
+  renderLink();
+}
 function boot() {
   buildSteps();
+  bootLink();
   $('#model').innerHTML = Object.entries(MODELS).map(([k, v]) => '<option value="' + k + '"' + (k === 'base.en' ? ' selected' : '') + '>' + esc(v.label) + '</option>').join('');
-  $('#file').addEventListener('change', () => { const f = $('#file').files[0]; $('#btnRun').disabled = !f; $('#btnMake').disabled = !f; if (f) readDuration(f); });
+  $('#file').addEventListener('change', () => { const f = $('#file').files[0]; $('#btnRun').disabled = !f; $('#btnMake').disabled = !f; if (f) readDuration(f); syncLinkNext(); });
   $('#lenSec').addEventListener('input', () => { st.lenTouched = true; });
   $('#btnRun').addEventListener('click', () => start({}));
   $('#btnMake').addEventListener('click', startMake);

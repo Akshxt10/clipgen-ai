@@ -16,6 +16,21 @@
 
   <section class="card">
     <h2>1 · Choose your video, then tap MAKE SHORTS</h2>
+    <div class="ytbox" id="ytBox">
+      <label for="ytUrl">YouTube link</label>
+      <div class="ytfield"><input id="ytUrl" type="text" inputmode="url" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Paste a YouTube link"><button id="ytClear" class="ytx hidden" type="button" aria-label="Clear the link">✕</button></div>
+      <p id="ytStatus" class="ytstatus" role="status" aria-live="polite"></p>
+      <div id="ytPanel" class="ytpanel hidden">
+        <div class="ytid"><span class="ytchip">YouTube</span><b id="ytIdText"></b><span id="ytMeta" class="ytmeta"></span></div>
+        <p id="ytDetail" class="note"></p>
+        <ul id="ytTips" class="yttips"></ul>
+        <button id="ytChoose" class="btn" type="button">Choose the video file</button>
+        <p id="ytNext" class="note ok-t hidden">✓ Video file chosen. Tap MAKE SHORTS below.</p>
+        <button id="ytPreviewBtn" class="btn small" type="button">▶ Preview here (playback only)</button><a id="ytOpen" class="btn small" target="_blank" rel="noopener noreferrer">Open on YouTube</a>
+        <div id="ytEmbed" class="ytembed hidden"></div>
+        <details><summary>Why can’t ClipGen use the link directly?</summary><ul id="ytWhy" class="yttips"></ul></details>
+      </div>
+    </div>
     <label for="file">Video with speech</label>
     <input id="file" type="file" accept="video/*,.mp4,.mov,.m4v,.mkv,.webm">
     <p class="note" id="fileInfo">Tap “Choose Files” (not “Photo Library”) so Safari gets your original file. This page works from a video file on your phone; it cannot fetch a video from a web link.</p>
