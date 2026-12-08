@@ -226,7 +226,8 @@ test('Export selected clips: real 9:16 MP4s, exact windows, captions on the clip
   assert.ok(!/EXPORT CLIP #3/.test(report), 'a clip that was not exported is not reported as exported');
   // a new analysis releases the old clip files
   const oldUrl = it[0].url;
-  await page.click('#btnRun'); await page.waitForSelector('#resultCard:not(.hidden)', { timeout: 120000 });
+  await page.click('#btnRun'); await page.waitForSelector('#resultCard.hidden', { state: 'attached', timeout: 30000 });         // the new analysis has begun (the start now checks the file is readable first, one tick)
+  await page.waitForSelector('#resultCard:not(.hidden)', { timeout: 120000 });
   const stillThere = await page.evaluate(async (u) => { try { await (await fetch(u)).arrayBuffer(); return true; } catch (_) { return false; } }, oldUrl);
   assert.equal(stillThere, false, 'old export files are released when a new analysis starts');
   assert.deepEqual(errors, []);

@@ -27,10 +27,11 @@ import { analyseScores, mergeSound, groupLine } from './sound-evidence.js';
 import { buildDiagnostics, diagSummaryLines, diagDetailText } from './yamnet-diagnostics.js';
 import { planChunks, checkpointKey, transcribeChunked } from './asr-chunks.js';
 import { MAKE, pickShorts, overallProgress, analysisLength } from './shorts.js';
-import { parseYouTubeUrl, resolveSource, reportLine, clockText } from './youtube.js';
+import { parseYouTubeUrl, resolveSource, reportLine, clockText, TITLE_TEXT } from './youtube.js';
+import { classifyFile, sourceSteps, fmtSize, GUIDE, UNREADABLE } from './source.js';
 import { clipWindow, buildClipCaptions, exportArgs, parseProbe, judgeOutput, progressFromLog, safeFileName, runExportQueue, captionVisibility, BAND, VF_BASE, OUT_W, OUT_H } from './export.js';
 
-const VERSION = 'highlights-v7-youtubelink';
+const VERSION = 'highlights-v8-sourcehandoff';
 const CONSENT_KEY = 'clipgen-yamnet-consent';
 const FLAG_KEY = 'clipgen-highlights-run';
 const CKPT_KEY = 'clipgen-highlights-ckpt';
@@ -90,6 +91,7 @@ function paint() {
 /* MAKE SHORTS: one progress bar over "analyse" (first 60 %) and "make the videos" (last 40 %), shown next to the big button */
 function makeItems() { return run && run.make && run.exp ? run.make.picked.map((c) => run.exp.items[c.id]).filter(Boolean) : []; }
 function paintMake() {
+  syncSource();
   const box = $('#mkProg'); if (!box || !run || !run.opts || !run.opts.make) return;
   box.classList.remove('hidden');
   let frac, label;
@@ -851,6 +853,7 @@ async function startExport() {
   try { if (run.wake) run.wake.release(); } catch (_) { /* ignore */ }
   st.exporting = false; st.xEngine = null;
   if (run.opts.make) { $('#btnMake').classList.remove('hidden'); $('#btnRun').classList.remove('hidden'); $('#btnCancel').classList.add('hidden'); }
+  syncSource();
   const f = exp.finished;
   $('#exportNote').textContent = f.done + ' of ' + picks.length + ' clip(s) exported' + (f.failed ? ', ' + f.failed + ' failed (see the card)' : '') + (f.cancelled ? ', ' + f.cancelled + ' cancelled' : '') + (f.skipped ? ', ' + f.skipped + ' not tried' : '') + '.' + (f.done ? ' Use “Download MP4” on each clip.' : '');
   syncExportUi();
@@ -891,6 +894,9 @@ async function start(o) {
   const make = !!(o && o.make === true);
   const file = $('#file').files[0];
   if (!file) return;
+  if (st.starting) return;
+  st.starting = true; const rd = await checkReadable(file); st.starting = false;
+  { if (!rd.ok) { showFileWarn('bad', rd.message); return; } showFileWarn(fileLevel(), (classifyFile({ name: file.name, type: file.type, size: file.size }) || {}).text || ''); }
   const num = (id, d, a, b) => { const v = Number($('#' + id).value); return Number.isFinite(v) ? clamp(v, a, b) : d; };
   // The sound model is downloaded ONLY after an explicit yes, with the sizes shown, and only when it is not already stored.
   let useYamnet = !!($('#useYamnet') && $('#useYamnet').checked);
@@ -944,7 +950,7 @@ async function start(o) {
   cleanup();
   run.pcm = null;                           // the audio is only needed during analysis; free it before any export
   st.running = false;
-  $('#btnRun').classList.remove('hidden'); $('#btnMake').classList.remove('hidden'); $('#btnCancel').classList.add('hidden');
+  $('#btnRun').classList.remove('hidden'); $('#btnMake').classList.remove('hidden'); $('#btnCancel').classList.add('hidden'); syncSource();
   refreshYamnetState();
   paint();
   showResult(ok, errMsg);
@@ -980,12 +986,12 @@ function readDuration(file) {
   v.onloadedmetadata = () => {
     st.videoDuration = Number.isFinite(v.duration) ? +v.duration.toFixed(1) : null;
     if (st.videoDuration) {
-      $('#fileInfo').textContent = file.name + ' · ' + mb(file.size) + ' · ' + clock(st.videoDuration) + ' long';
+      setFileMeta(file, clock(st.videoDuration) + ' long');
       if (!st.lenTouched) $('#lenSec').value = String(Math.min(Math.floor(st.videoDuration), 60));      // never overwrite a length you typed or that a recovery restored (resume needs identical settings)
     }
     done();
   };
-  v.onerror = () => { st.videoDuration = null; $('#fileInfo').textContent = file.name + ' · ' + mb(file.size) + ' · (this browser could not read the length — set “Analyse how many seconds” yourself)'; done(); };
+  v.onerror = () => { st.videoDuration = null; setFileMeta(file, 'this browser could not read the length — open “Advanced settings” and set “Analyse how many seconds” yourself'); done(); };
   v.src = u;
 }
 /* the phone locking or Safari going to the background can suspend or kill the run: record it, and get the screen-lock back */
@@ -1044,25 +1050,59 @@ function bootYamnetUi() {
 }
 /* YOUTUBE LINK: a link is recognised, previewed in YouTube's own player and passed to the report. It is never fetched or processed:
    YouTube offers no permitted way for a page to read a video's picture and sound (see youtube.js). The video FILE is the source. */
-function closePreview() { const box = $('#ytEmbed'); box.innerHTML = ''; box.classList.add('hidden'); $('#ytPreviewBtn').textContent = '▶ Preview here (playback only)'; }
-function syncLinkNext() { $('#ytNext').classList.toggle('hidden', !(st.yt && $('#file').files[0])); }
+function closePreview() { const box = $('#ytEmbed'); box.innerHTML = ''; box.classList.add('hidden'); $('#ytPreviewBtn').textContent = '▶ Preview here'; }
+/* SOURCE HANDOFF: the tracker, the "preview vs processing" boxes and which Choose/Replace button is shown all follow the same three facts:
+   is a link recognised, is a usable video file chosen, is the generator busy. */
+function curFile() { return $('#file').files[0] || null; }
+function fileLevel() { const f = curFile(); const c = f ? classifyFile({ name: f.name, type: f.type, size: f.size }) : null; return c ? c.level : null; }
+function syncSource() {
+  const f = curFile(), lvl = fileLevel(), usable = !!f && lvl !== 'block', busy = !!(st.running || st.exporting);
+  const steps = sourceSteps({ link: st.yt, file: f ? { name: f.name, size: f.size } : null, fileLevel: lvl, busy });
+  $('#srcSteps').innerHTML = steps.map((x) => '<li class="' + x.state + '" data-step="' + x.id + '"><span class="ic">' + (x.state === 'done' ? '✓' : x.state === 'active' ? '●' : '○') + '</span><span class="tx"><b>' + esc(x.label) + '</b><span>' + esc(x.detail) + '</span></span></li>').join('');
+  const pc = $('#ytProcText'); pc.textContent = usable ? '✓ Using your video file: ' + f.name + ' (' + fmtSize(f.size) + ').' : 'Needs the video as a file. A link alone cannot be processed.';
+  pc.parentElement.classList.toggle('has', usable);
+  $('#ytChoose').classList.toggle('hidden', usable);                                   // the prominent "Choose" lives with the link until a file is chosen; then "Replace file" takes over
+  $('#pickBtn').classList.toggle('hidden', usable || !!st.yt);
+  $('#fileCard').classList.toggle('hidden', !f);
+  for (const id of ['#pickBtn', '#ytChoose', '#btnReplace']) $(id).disabled = busy;
+  $('#makeHint').classList.toggle('hidden', usable);
+  $('#btnMake').disabled = !usable || busy; $('#btnRun').disabled = !usable || busy;
+}
+function setFileMeta(file, extra) { $('#fileMeta').textContent = fmtSize(file.size) + (extra ? ' · ' + extra : ''); }
+function showFileWarn(level, text) { const w = $('#fileWarn'); w.textContent = text || ''; w.className = 'banner ' + (level === 'block' || level === 'bad' ? 'bad' : 'warn') + (text ? '' : ' hidden'); }
+function openPicker() { if (st.running || st.exporting) return; const f = $('#file'); try { $('#fileBlock').scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } catch (_) { /* optional */ } f.click(); }
+function onFileChosen() {
+  const f = curFile(), c = f ? classifyFile({ name: f.name, type: f.type, size: f.size }) : null;
+  if (f) { $('#fileName').textContent = f.name; setFileMeta(f, ''); }
+  showFileWarn(c ? c.level : null, c ? c.text : '');
+  st.videoDuration = null;
+  if (f && c.level !== 'block') readDuration(f);
+  syncSource();
+}
+async function checkReadable(file) {
+  try { const b = await file.slice(0, 4096).arrayBuffer(); return b && b.byteLength > 0 ? { ok: true } : { ok: false, message: UNREADABLE }; } catch (_) { return { ok: false, message: UNREADABLE }; }
+}
+function renderGuide() {
+  $('#guideBody').innerHTML = GUIDE.map((g) => '<h4>' + esc(g.title) + '</h4><' + (g.id === 'app' ? 'ul' : 'ol') + '>' + g.steps.map((x) => '<li>' + esc(x) + '</li>').join('') + '</' + (g.id === 'app' ? 'ul' : 'ol') + '>' + (g.note ? '<p class="gn">' + esc(g.note) + '</p>' : '')).join('');
+}
 function renderLink() {
   const text = $('#ytUrl').value, parsed = text.trim() ? parseYouTubeUrl(text) : null;
   st.yt = parsed && parsed.ok ? parsed : null;
   $('#ytClear').classList.toggle('hidden', !text);
   const stat = $('#ytStatus'), panel = $('#ytPanel');
   closePreview();
-  if (!parsed) { stat.textContent = ''; stat.className = 'ytstatus'; panel.classList.add('hidden'); syncLinkNext(); return; }
-  if (!parsed.ok) { stat.textContent = parsed.message; stat.className = 'ytstatus bad-t'; panel.classList.add('hidden'); syncLinkNext(); return; }
-  const res = resolveSource(parsed);
+  if (!parsed) { stat.textContent = ''; stat.className = 'ytstatus'; panel.classList.add('hidden'); syncSource(); return; }
+  if (!parsed.ok) { stat.textContent = parsed.message; stat.className = 'ytstatus bad-t'; panel.classList.add('hidden'); syncSource(); return; }
+  const hadLink = panel.classList.contains('hidden') === false; const res = resolveSource(parsed);
   stat.textContent = '✓ ' + res.headline; stat.className = 'ytstatus ok-t';
   $('#ytIdText').textContent = 'Video ID ' + parsed.id;
   $('#ytMeta').textContent = ({ watch: 'video link', 'short-link': 'short link', shorts: 'Shorts link', live: 'live link', embed: 'embed link' }[parsed.kind] || 'video link') + (parsed.startSec ? ' · starts at ' + clockText(parsed.startSec) : '') + (parsed.listIgnored ? ' · playlist part ignored' : '');
   $('#ytDetail').textContent = res.detail;
-  $('#ytTips').innerHTML = res.tips.map((t) => '<li>' + esc(t) + '</li>').join('');
+  $('#ytTitle').textContent = TITLE_TEXT;
+  if (!hadLink && !curFile()) $('#guide').open = true;
   $('#ytWhy').innerHTML = res.methods.map((m) => '<li><b>' + esc(m.name) + '</b>: ' + esc(m.why) + '</li>').join('');
   $('#ytOpen').href = parsed.canonicalUrl;
-  panel.classList.remove('hidden'); syncLinkNext();
+  panel.classList.remove('hidden'); syncSource();
 }
 function toggleLinkPreview() {
   const box = $('#ytEmbed');
@@ -1077,14 +1117,15 @@ function bootLink() {
   ['input', 'change'].forEach((ev) => u.addEventListener(ev, renderLink));
   $('#ytClear').addEventListener('click', () => { u.value = ''; renderLink(); u.focus(); });
   $('#ytPreviewBtn').addEventListener('click', toggleLinkPreview);
-  $('#ytChoose').addEventListener('click', () => { const f = $('#file'); try { f.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch (_) { /* optional */ } f.click(); });
+  ['#ytChoose', '#pickBtn', '#btnReplace'].forEach((id) => $(id).addEventListener('click', openPicker));
+  renderGuide();
   renderLink();
 }
 function boot() {
   buildSteps();
   bootLink();
   $('#model').innerHTML = Object.entries(MODELS).map(([k, v]) => '<option value="' + k + '"' + (k === 'base.en' ? ' selected' : '') + '>' + esc(v.label) + '</option>').join('');
-  $('#file').addEventListener('change', () => { const f = $('#file').files[0]; $('#btnRun').disabled = !f; $('#btnMake').disabled = !f; if (f) readDuration(f); syncLinkNext(); });
+  $('#file').addEventListener('change', onFileChosen);
   $('#lenSec').addEventListener('input', () => { st.lenTouched = true; });
   $('#btnRun').addEventListener('click', () => start({}));
   $('#btnMake').addEventListener('click', startMake);

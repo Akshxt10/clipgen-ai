@@ -103,10 +103,13 @@ export function embedUrl(id, startSec) {
 }
 
 /** What each official YouTube mechanism can and cannot do for ClipGen. `readsMedia` is true only if it hands the page the video's picture AND sound. */
+/** What the title row of the source card says. The title is never fetched; see the 'title' entry below. */
+export const TITLE_TEXT = 'Not looked up. The preview player normally shows it.';
 export const ACCESS_METHODS = [
   { id: 'iframe-embed', name: 'YouTube player (embed)', readsMedia: false, allowed: true, use: 'preview', why: 'It plays the video inside YouTube’s own player. The page never receives the picture or the sound, so nothing can be analysed.' },
   { id: 'data-api', name: 'YouTube Data API', readsMedia: false, allowed: true, use: 'none', why: 'It returns information about a video (title, length), not the video. It also needs an API key from a Google Cloud project.' },
   { id: 'captions-api', name: 'YouTube captions API', readsMedia: false, allowed: true, use: 'none', why: 'It needs the video owner’s sign-in and returns text, not video.' },
+  { id: 'title', name: 'Reading the video title', readsMedia: false, allowed: true, use: 'none', why: 'The title is not looked up. The documented way (the Data API) needs a Google Cloud API key, and the oEmbed address is not part of the YouTube developer documentation we found. The preview player normally shows the title itself.' },
   { id: 'download', name: 'Downloading the video from YouTube', readsMedia: true, allowed: false, use: 'none', why: 'YouTube’s developer policies do not allow downloading, storing or separating YouTube video or audio outside its own player.' }
 ];
 

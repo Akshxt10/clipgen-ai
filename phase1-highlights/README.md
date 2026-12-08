@@ -211,3 +211,14 @@ The page has a YouTube link box. It validates the link (`youtube.js`: watch, you
 `youtube.js` makes no network request (a test fails if it ever uses fetch or a downloader/undocumented endpoint). The only new outside request is the Preview iframe, and only after a tap.
 
 **Not yet verified on a real iPhone:** the Preview player playing in Safari (embed referrer rules), the "Choose the video file" button opening the Files picker, pasting from the Share sheet text, layout of the link box.
+
+## Source handoff (YouTube link → video file → MAKE SHORTS)
+
+The top card is now one flow: an optional YouTube link, then the video file, then MAKE SHORTS (unchanged).
+- **Source card** (link recognised): video ID, kind, start time; a **PREVIEW** box (YouTube's own player, playback only) next to a **PROCESSING** box that says the link cannot be processed and turns green with the file name once a file is chosen; a three-step tracker (link → video file → MAKE SHORTS); one prominent "Choose the video file" button.
+- **Title:** not shown from a lookup. The documented route (Data API) needs a Google Cloud API key, and I found no YouTube developer documentation for the oEmbed address, so nothing is fetched; the card says "Not looked up. The preview player normally shows it." (`youtube.js` `TITLE_TEXT`, `ACCESS_METHODS` entry `title`).
+- **File card** (`source.js`): name, size, length, "Replace file" (locked while the generator is busy). Empty or clearly-not-video files are blocked with a reason; files of 500 MB or more get an honest "not tested on a phone" warning (2 GB: "very large"); at start the page reads the first bytes and, if Safari cannot (for example an iCloud video still downloading), says so and starts nothing.
+- **Guide** ("How to get a video file", opens when a link needs a file): your own upload via YouTube Studio → Content → menu → Download (YouTube's help page lists computer steps only; MP4 720p/360p; own videos only; five downloads per video per day), Google Takeout, a video already on the phone, and what does not work (the link itself; offline downloads in the YouTube app are encrypted and play only there). No third-party tools or workarounds are mentioned.
+- **iPhone layout:** 44 px tap targets, nothing wider than the screen at 320/375/390/768 px (tested in headless Chromium, not on a phone).
+
+**Not yet verified on a real iPhone:** the layout and tap sizes on the actual device, the Files picker from Choose/Replace, the hidden file input in Safari, whether the preview player shows the title, the large-file warning with a real 500 MB+ video, and the iCloud "cannot read" message.

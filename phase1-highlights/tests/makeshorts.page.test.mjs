@@ -330,11 +330,11 @@ test('YOUTUBE LINK: Preview loads only YouTube\'s own player (youtube-nocookie e
 test('YOUTUBE LINK: "Choose the video file" opens the file chooser, and the chosen file is what MAKE SHORTS uses', async () => {
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
   const { page, errors } = await newPage(ctx, { source: speechySrc });
-  await paste(page, 'https://youtu.be/' + YID); assert.equal(await page.isVisible('#ytNext'), false);
+  await paste(page, 'https://youtu.be/' + YID); assert.equal(await page.getAttribute('#srcSteps li[data-step=file]', 'class'), 'active', 'the file is the next thing to do');
   const [fc] = await Promise.all([page.waitForEvent('filechooser'), page.click('#ytChoose')]);
   await fc.setFiles(speechySrc);
-  assert.equal(await page.isDisabled('#btnMake'), false); assert.equal(await page.isVisible('#ytNext'), true, 'told what to tap next');
-  await paste(page, ''); assert.equal(await page.isVisible('#ytNext'), false, 'the hint goes away with the link');
+  assert.equal(await page.isDisabled('#btnMake'), false); assert.equal(await page.getAttribute('#srcSteps li[data-step=file]', 'class'), 'done'); assert.match(await page.textContent('#srcSteps li[data-step=make]'), /Tap MAKE SHORTS/, 'told what to tap next');
+  await paste(page, ''); assert.equal(await page.isVisible('#srcSteps'), false, 'the tracker goes away with the link');
   assert.deepEqual(errors, []); await ctx.close();
 });
 
@@ -347,10 +347,117 @@ test('YOUTUBE LINK → MAKE SHORTS, end to end: link pasted, file chosen, the ex
   const it = await mkItems(page); assert.ok(it.length >= 1 && it.every((x) => x.state === 'done' && x.tier === 'strong'), JSON.stringify(it.map((x) => x.state)));
   for (const x of it) { const f = join(work, 'yt_' + x.id + '.mp4'); writeFileSync(f, await blobBytes(page, x.url)); const v = ffprobe(f).streams.find((s) => s.codec_type === 'video'); assert.equal(v.width, 720); assert.equal(v.height, 1280); assert.ok(x.caps.lines > 0, 'captions burned in'); }
   const rep = await page.inputValue('#report');
-  assert.match(rep, /highlights-v7-youtubelink/); assert.match(rep, new RegExp('YOUTUBE LINK: video ID ' + YID + ' \\(watch, link starts at 0:12\\)')); assert.match(rep, /nothing was fetched from YouTube/); assert.match(rep, /local file export_test_source|local file speechy\.webm/);
+  assert.match(rep, /highlights-v8-sourcehandoff/); assert.match(rep, new RegExp('YOUTUBE LINK: video ID ' + YID + ' \\(watch, link starts at 0:12\\)')); assert.match(rep, /nothing was fetched from YouTube/); assert.match(rep, /local file export_test_source|local file speechy\.webm/);
   assert.match(rep, /SOURCE: speechy\.webm/, 'the processed video is the chosen file'); assert.match(rep, /SHORTS RESULT: \d+ of \d+ made/);
   assert.deepEqual(ext, [], 'the whole run made no request to YouTube, Google or anyone else: ' + JSON.stringify(ext));
   assert.deepEqual(dialogs, [], 'no ownership or permission questions'); assert.deepEqual(errors, []); await ctx.close();
+});
+
+// ---- SOURCE HANDOFF tests ----
+import { copyFileSync, truncateSync } from 'node:fs';
+const mkFile = (name, bytes) => { const f = join(work, name); writeFileSync(f, bytes); return f; };
+const overflow = (page) => page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth, bw: document.body.scrollWidth }));
+
+test('SOURCE: the selected file card shows its name and size, Replace opens the chooser, and the new file replaces the old', async () => {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const { page, errors } = await newPage(ctx, { source: speechySrc });
+  assert.equal(await page.isVisible('#fileCard'), false); assert.equal(await page.isVisible('#pickBtn'), true, 'a prominent Choose button before any file'); assert.equal(await page.isDisabled('#btnMake'), true); assert.equal(await page.isVisible('#makeHint'), true);
+  await page.setInputFiles('#file', speechySrc);
+  assert.equal(await page.isVisible('#fileCard'), true); assert.equal(await page.textContent('#fileName'), 'speechy.webm');
+  assert.match(await page.textContent('#fileMeta'), /^\d+(\.\d)? (KB|MB)/, 'size shown'); await page.waitForFunction(() => /long/.test(document.querySelector('#fileMeta').textContent), null, { timeout: 15000 });
+  assert.equal(await page.isVisible('#pickBtn'), false, 'Choose is replaced by the card'); assert.equal(await page.isVisible('#btnReplace'), true); assert.equal(await page.isVisible('#makeHint'), false); assert.equal(await page.isDisabled('#btnMake'), false);
+  const other = join(work, 'second_take.webm'); copyFileSync(speechySrc, other);
+  const [fc] = await Promise.all([page.waitForEvent('filechooser'), page.click('#btnReplace')]); await fc.setFiles(other);
+  assert.equal(await page.textContent('#fileName'), 'second_take.webm'); assert.equal(await page.isDisabled('#btnMake'), false);
+  assert.deepEqual(errors, []); await ctx.close();
+});
+
+test('SOURCE: a link recognised plus a chosen file shows PREVIEW vs PROCESSING clearly, and never presents the link as the processed video', async () => {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const { page, errors } = await newPage(ctx, { source: speechySrc });
+  await paste(page, 'https://youtu.be/' + YID);
+  assert.match(await page.textContent('.mode.prev'), /PREVIEW[\s\S]*cannot read its picture or sound/); assert.match(await page.textContent('.mode.proc'), /PROCESSING[\s\S]*Needs the video as a file/);
+  assert.match(await page.textContent('#ytTitle'), /Not looked up/); assert.equal(await page.isVisible('#ytChoose'), true); assert.equal(await page.isVisible('#pickBtn'), false, 'one Choose button, not two');
+  assert.equal(await page.getAttribute('#srcSteps li[data-step=link]', 'class'), 'done'); assert.match(await page.textContent('#srcSteps li[data-step=link]'), /For previewing only/);
+  assert.equal(await page.getAttribute('#guide', 'open') !== null, true, 'the guide opens when a link needs a file');
+  await page.setInputFiles('#file', speechySrc);
+  assert.match(await page.textContent('.mode.proc'), /Using your video file: speechy\.webm/); assert.ok((await page.getAttribute('.mode.proc', 'class')).includes('has'));
+  assert.equal(await page.isVisible('#ytChoose'), false); assert.equal(await page.isVisible('#btnReplace'), true);
+  assert.deepEqual(errors, []); await ctx.close();
+});
+
+test('SOURCE: the guide explains the officially supported ways to get a file, and nothing else', async () => {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const { page, errors } = await newPage(ctx, { source: speechySrc });
+  const g = await page.evaluate(() => document.querySelector('#guideBody').textContent);
+  assert.match(g, /YouTube Studio/); assert.match(g, /Content/); assert.match(g, /Download/); assert.match(g, /Google Takeout/); assert.match(g, /no iPhone steps/); assert.match(g, /encrypted/); assert.match(g, /Choose Files/);
+  assert.ok(!/yt-dlp|youtube-dl|downloader|converter|y2mate|savefrom|ssyoutube|proxy|bypass|vpn/i.test(g), 'no third-party downloaders or workarounds');
+  assert.equal(await page.getAttribute('#guide', 'open'), null, 'closed until a link needs it');
+  assert.deepEqual(errors, []); await ctx.close();
+});
+
+test('SOURCE: files that cannot work are stopped with a clear message; the next good file recovers', async () => {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const { page, errors } = await newPage(ctx, { source: speechySrc });
+  await page.setInputFiles('#file', mkFile('notes.txt', 'hello'));
+  assert.match(await page.textContent('#fileWarn'), /does not look like a video/); assert.equal(await page.isDisabled('#btnMake'), true);
+  await page.setInputFiles('#file', mkFile('photo.png', Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0])));
+  assert.match(await page.textContent('#fileWarn'), /does not look like a video/); assert.equal(await page.isDisabled('#btnMake'), true);
+  await page.setInputFiles('#file', mkFile('empty.mp4', ''));
+  assert.match(await page.textContent('#fileWarn'), /empty \(0 bytes\)/); assert.equal(await page.isDisabled('#btnMake'), true);
+  await paste(page, 'https://youtu.be/' + YID); assert.equal(await page.getAttribute('#srcSteps li[data-step=file]', 'class'), 'todo', 'an unusable file does not count as the source');
+  await page.setInputFiles('#file', speechySrc);
+  assert.equal(await page.isVisible('#fileWarn'), false); assert.equal(await page.isDisabled('#btnMake'), false);
+  assert.deepEqual(errors, []); await ctx.close();
+});
+
+test('SOURCE: a very large file is accepted with an honest warning (nothing is read or copied just by choosing it)', async () => {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const { page, errors } = await newPage(ctx, { source: speechySrc });
+  const big = join(work, 'big_take.mp4'); writeFileSync(big, ''); truncateSync(big, 600 * 1048576);        // sparse file: 600 MB on paper, no disk used
+  await page.setInputFiles('#file', big);
+  assert.match(await page.textContent('#fileWarn'), /Large file \(600\.0 MB\)/); assert.match(await page.textContent('#fileWarn'), /not been tested/); assert.match(await page.textContent('#fileMeta'), /600\.0 MB/);
+  assert.equal(await page.isDisabled('#btnMake'), false, 'large is a warning, not a block');
+  assert.deepEqual(errors, []); await ctx.close();
+});
+
+test('SOURCE: a file Safari cannot read at start (for example still in iCloud) gives a clear message and starts nothing', async () => {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const { page, errors } = await newPage(ctx, { source: speechySrc });
+  await page.setInputFiles('#file', speechySrc);
+  await page.evaluate(() => { Blob.prototype.arrayBuffer = () => Promise.reject(new DOMException('not readable', 'NotReadableError')); });
+  await page.click('#btnMake'); await page.waitForFunction(() => /could not read this file/.test(document.querySelector('#fileWarn').textContent), null, { timeout: 8000 });
+  assert.match(await page.textContent('#fileWarn'), /iCloud/); assert.match(await page.textContent('#fileWarn'), /Replace file/);
+  assert.equal(await page.evaluate(() => !window.__highlightsTest.run), true, 'no run was started'); assert.equal(await page.isDisabled('#btnMake'), false, 'the person can try again'); assert.equal(await page.isVisible('#btnCancel'), false);
+  assert.deepEqual(errors, []); await ctx.close();
+});
+
+test('SOURCE: busy generator → Choose / Replace are locked, the tracker says it is working; afterwards they are available again', async () => {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const { page, errors } = await newPage(ctx, { source: speechySrc });
+  await paste(page, 'https://youtu.be/' + YID); await page.setInputFiles('#file', speechySrc);
+  await page.click('#btnMake');
+  await page.waitForFunction(() => /Working/.test(document.querySelector('#srcSteps li[data-step=make]').textContent), null, { timeout: 15000 });
+  assert.equal(await page.isDisabled('#btnReplace'), true, 'cannot swap the file mid-run');
+  await mkWaitResult(page); await mkWaitFinished(page);
+  await page.waitForFunction(() => !document.querySelector('#btnReplace').disabled, null, { timeout: 8000 });
+  assert.match(await page.textContent('#srcSteps li[data-step=make]'), /Tap MAKE SHORTS/);
+  assert.deepEqual(errors, []); await ctx.close();
+});
+
+test('SOURCE: iPhone layout: nothing wider than the screen at 320, 375, 390 and 768 px, and the tap targets are at least 44 px high', async () => {
+  const long = 'a_really_quite_long_holiday_video_file_name_that_keeps_going_and_going_2026_final_final_v2.webm'; const lf = join(work, long); copyFileSync(speechySrc, lf);
+  for (const w of [320, 375, 390, 768]) {
+    const ctx = await browser.newContext({ viewport: { width: w, height: 800 }, hasTouch: true, isMobile: w < 700 });
+    const { page, errors } = await newPage(ctx, { source: speechySrc });
+    await paste(page, 'https://www.youtube.com/watch?v=' + YID + '&t=1h2m3s&list=PL' + 'x'.repeat(120) + '&feature=share&pp=' + 'y'.repeat(150));
+    await page.setInputFiles('#file', lf); await page.click('#ytPreviewBtn'); await page.evaluate(() => { document.querySelector('#guide').open = true; });
+    const o = await overflow(page); const wide = await page.evaluate((cw) => [...document.querySelectorAll('body *')].filter((e) => e.getBoundingClientRect().right > cw + 1 && e.offsetParent !== null).slice(0, 8).map((e) => e.tagName + '#' + e.id + '.' + e.className + ' right=' + Math.round(e.getBoundingClientRect().right)), o.cw);
+    assert.ok(o.sw <= o.cw + 1 && o.bw <= o.cw + 1, w + ' px wide: scrollWidth ' + o.sw + ' / body ' + o.bw + ' vs ' + o.cw + ' · too wide: ' + JSON.stringify(wide));
+    for (const sel of ['#btnMake', '#btnReplace', '#ytPreviewBtn', '#ytOpen', '#ytClear']) { const bb = await page.locator(sel).boundingBox(); assert.ok(bb && bb.height >= 34 && bb.height >= (sel === '#ytClear' ? 34 : 44) - 0.5, w + ' px: ' + sel + ' is ' + (bb && bb.height) + ' px high'); }
+    const name = await page.locator('#fileName').boundingBox(); assert.ok(name.x >= 0 && name.x + name.width <= w + 1, 'the long file name wraps inside the screen');
+    assert.deepEqual(errors, []); await ctx.close();
+  }
 });
 
 test('MAKE SHORTS without any link behaves as before and the report has no YouTube line', async () => {

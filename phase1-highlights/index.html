@@ -15,25 +15,40 @@
   <div id="crashBanner" class="banner bad hidden"></div>
 
   <section class="card">
-    <h2>1 · Choose your video, then tap MAKE SHORTS</h2>
+    <h2>1 · Get your video, then tap MAKE SHORTS</h2>
     <div class="ytbox" id="ytBox">
-      <label for="ytUrl">YouTube link</label>
+      <label for="ytUrl">YouTube link <span class="opt">(optional)</span></label>
       <div class="ytfield"><input id="ytUrl" type="text" inputmode="url" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Paste a YouTube link"><button id="ytClear" class="ytx hidden" type="button" aria-label="Clear the link">✕</button></div>
       <p id="ytStatus" class="ytstatus" role="status" aria-live="polite"></p>
       <div id="ytPanel" class="ytpanel hidden">
         <div class="ytid"><span class="ytchip">YouTube</span><b id="ytIdText"></b><span id="ytMeta" class="ytmeta"></span></div>
-        <p id="ytDetail" class="note"></p>
-        <ul id="ytTips" class="yttips"></ul>
-        <button id="ytChoose" class="btn" type="button">Choose the video file</button>
-        <p id="ytNext" class="note ok-t hidden">✓ Video file chosen. Tap MAKE SHORTS below.</p>
-        <button id="ytPreviewBtn" class="btn small" type="button">▶ Preview here (playback only)</button><a id="ytOpen" class="btn small" target="_blank" rel="noopener noreferrer">Open on YouTube</a>
+        <p class="yttitle"><span>Title</span><em id="ytTitle"></em></p>
+        <div class="twin">
+          <div class="mode prev"><span class="badge">PREVIEW</span><p>Plays inside YouTube’s own player. ClipGen cannot read its picture or sound.</p>
+            <button id="ytPreviewBtn" class="btn small" type="button">▶ Preview here</button><a id="ytOpen" class="btn small" target="_blank" rel="noopener noreferrer">Open on YouTube</a></div>
+          <div class="mode proc"><span class="badge">PROCESSING</span><p id="ytProcText"></p></div>
+        </div>
         <div id="ytEmbed" class="ytembed hidden"></div>
+        <p id="ytDetail" class="note"></p>
+        <ol id="srcSteps" class="srcsteps"></ol>
+        <button id="ytChoose" class="btn big" type="button">Choose the video file</button>
         <details><summary>Why can’t ClipGen use the link directly?</summary><ul id="ytWhy" class="yttips"></ul></details>
       </div>
     </div>
-    <label for="file">Video with speech</label>
-    <input id="file" type="file" accept="video/*,.mp4,.mov,.m4v,.mkv,.webm">
-    <p class="note" id="fileInfo">Tap “Choose Files” (not “Photo Library”) so Safari gets your original file. This page works from a video file on your phone; it cannot fetch a video from a web link.</p>
+
+    <div class="fileblock" id="fileBlock">
+      <input id="file" type="file" accept="video/*,.mp4,.mov,.m4v,.mkv,.webm" class="vh" tabindex="-1" aria-label="Video file">
+      <button id="pickBtn" class="btn big" type="button">Choose video file</button>
+      <div id="fileCard" class="filecard hidden">
+        <span class="badge ok">SELECTED VIDEO</span>
+        <b id="fileName" class="fname"></b>
+        <span id="fileMeta" class="fmeta"></span>
+        <button id="btnReplace" class="btn small" type="button">Replace file</button>
+      </div>
+      <div id="fileWarn" class="banner warn hidden" role="status"></div>
+      <p class="note" id="fileInfo">Tap “Choose Files” (not “Photo Library”) so Safari gets your original file. ClipGen works from a video file on your phone; it cannot fetch a video from a web link.</p>
+      <details id="guide"><summary>How to get a video file</summary><div id="guideBody"></div></details>
+    </div>
     <div class="make" id="makeBox">
       <label>How many Shorts</label>
       <div><label class="radio"><input type="radio" name="mkCount" value="3" checked> 3</label><label class="radio"><input type="radio" name="mkCount" value="5"> 5</label></div>
@@ -42,6 +57,7 @@
       <p class="note">Speech recognition is the slow part, so longer takes longer. How fast it is on your phone has not been measured yet. For another start time or an exact length, open “Advanced settings”.</p>
       <label class="radio" style="display:block;margin:8px 0"><input type="checkbox" id="mkReview"> Let me review the moments before the videos are made</label>
       <button id="btnMake" class="btn big" disabled>✨ MAKE SHORTS</button>
+      <p id="makeHint" class="note">Choose a video file above to enable MAKE SHORTS.</p>
       <button id="btnCancel" class="btn danger hidden">■ Cancel</button>
       <div id="mkProg" class="mkprog hidden"><div class="plabel"><span id="mkLabel"></span><span id="mkPct"></span></div><div class="bar"><i id="mkFill"></i></div></div>
       <p class="note">Only moments that pass the quality checks are made: you may get fewer Shorts than you asked for, or none, and weaker moments are never made for you. Keep this tab open and the screen on while it works. The first run downloads the speech model and video engine; they are cached afterwards.</p>
