@@ -29,9 +29,11 @@ import { planChunks, checkpointKey, transcribeChunked } from './asr-chunks.js';
 import { MAKE, pickShorts, overallProgress, analysisLength } from './shorts.js';
 import { parseYouTubeUrl, resolveSource, reportLine, clockText, TITLE_TEXT } from './youtube.js';
 import { classifyFile, sourceSteps, fmtSize, GUIDE, UNREADABLE } from './source.js';
+import { resolveLink, describeLink, reportLineUrl } from './providers.js';
+import { FETCH_MAX_BYTES } from './download.js';
 import { clipWindow, buildClipCaptions, exportArgs, parseProbe, judgeOutput, progressFromLog, safeFileName, runExportQueue, captionVisibility, BAND, VF_BASE, OUT_W, OUT_H } from './export.js';
 
-const VERSION = 'highlights-v8-sourcehandoff';
+const VERSION = 'highlights-v9-urlengine';
 const CONSENT_KEY = 'clipgen-yamnet-consent';
 const FLAG_KEY = 'clipgen-highlights-run';
 const CKPT_KEY = 'clipgen-highlights-ckpt';
@@ -62,7 +64,7 @@ const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const clock = (s) => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
 
-const st = { yt: null, engine: null, rec: null, running: false, exporting: false, xEngine: null, urls: [], timer: null, videoDuration: null, videoUrl: null };
+const st = { yt: null, url: null, urlFile: null, urlInfo: null, fetching: null, engine: null, rec: null, running: false, exporting: false, xEngine: null, urls: [], timer: null, videoDuration: null, videoUrl: null };
 let run = null;
 
 /* ---------------- UI ---------------- */
@@ -556,6 +558,7 @@ function buildReport(ok, errMsg) {
   if (run.opts.make) L.push('MODE: MAKE SHORTS · wanted ' + run.opts.numClips + ' · review before making: ' + (run.opts.review ? 'yes' : 'no') + ' · only strong highlights (or, if there are none, vetted coherent segments) are made; weaker candidates and loudness-only guesses never');
   L.push('VERDICT: ' + (ok ? verdictFor(true).title : 'NOT FINISHED — ' + (errMsg || '').split('\n')[0]));
   if (r.env) L.push('DEVICE: ' + (r.env.iosVersion ? 'iOS ' + r.env.iosVersion : 'non-iOS') + ' · cores ' + r.env.cores + ' · screen ' + r.env.screen);
+  { const ul = reportLineUrl(run.urlInfo); if (ul) L.push(ul); }
   { const yl = reportLine(run.yt, run.opts && run.opts.file && run.opts.file.name); if (yl) L.push(yl); }
   if (r.source) L.push('SOURCE: ' + r.source.name + ' · ' + r.source.sizeMB + ' MB · duration ' + r.source.durationSec + ' s · ' + r.source.how);
   if (r.audio) L.push('AUDIO: ' + r.audio.seconds + ' s · level ' + r.audio.rmsDb + ' dBFS · extracted in ' + sec(r.audio.ms));
@@ -892,7 +895,7 @@ function cleanup() {
 async function start(o) {
   if (st.running || st.exporting) return;
   const make = !!(o && o.make === true);
-  const file = $('#file').files[0];
+  const file = curFile();
   if (!file) return;
   if (st.starting) return;
   st.starting = true; const rd = await checkReadable(file); st.starting = false;
@@ -916,7 +919,7 @@ async function start(o) {
   };
   revokeExportUrls();                       // clips exported from an earlier analysis are released
   if (st.videoUrl) { try { URL.revokeObjectURL(st.videoUrl); } catch (_) { /* ignore */ } st.videoUrl = null; $('#vid').removeAttribute('src'); }
-  run = { opts, rec: { version: VERSION }, steps: {}, timing: {}, errors: [], mem: [], t0: performance.now(), cancelled: false, current: null, frac: 0, label: 'Starting …', clips: [], yt: st.yt };
+  run = { opts, rec: { version: VERSION }, steps: {}, timing: {}, errors: [], mem: [], t0: performance.now(), cancelled: false, current: null, frac: 0, label: 'Starting …', clips: [], yt: st.yt, urlInfo: st.urlInfo };
   st.running = true;
   $('#crashBanner').classList.add('hidden');
   patchFlag({ step: 'env', version: VERSION, model: opts.model, start: opts.start, len: opts.len, file: { name: file.name, size: file.size }, chunk: null, hiddenCount: 0, hiddenMs: 0, hiddenNow: false, hiddenSince: null, unloaded: false });
@@ -962,7 +965,7 @@ async function start(o) {
 /* the one-tap button: the settings it controls are written into the normal fields first, so the report and crash recovery see exactly what ran */
 async function startMake() {
   if (st.running || st.exporting) return;
-  const file = $('#file').files[0]; if (!file) return;
+  const file = curFile(); if (!file) return;
   const count = Number((document.querySelector('input[name=mkCount]:checked') || {}).value) === 5 ? 5 : MAKE.defaultCount;
   $('#numClips').value = String(count);
   const startSec = Number($('#startSec').value);
@@ -1053,10 +1056,10 @@ function bootYamnetUi() {
 function closePreview() { const box = $('#ytEmbed'); box.innerHTML = ''; box.classList.add('hidden'); $('#ytPreviewBtn').textContent = '▶ Preview here'; }
 /* SOURCE HANDOFF: the tracker, the "preview vs processing" boxes and which Choose/Replace button is shown all follow the same three facts:
    is a link recognised, is a usable video file chosen, is the generator busy. */
-function curFile() { return $('#file').files[0] || null; }
+function curFile() { return st.urlFile || $('#file').files[0] || null; }
 function fileLevel() { const f = curFile(); const c = f ? classifyFile({ name: f.name, type: f.type, size: f.size }) : null; return c ? c.level : null; }
 function syncSource() {
-  const f = curFile(), lvl = fileLevel(), usable = !!f && lvl !== 'block', busy = !!(st.running || st.exporting);
+  const f = curFile(), lvl = fileLevel(), usable = !!f && lvl !== 'block', busy = !!(st.running || st.exporting || st.fetching);
   const steps = sourceSteps({ link: st.yt, file: f ? { name: f.name, size: f.size } : null, fileLevel: lvl, busy });
   $('#srcSteps').innerHTML = steps.map((x) => '<li class="' + x.state + '" data-step="' + x.id + '"><span class="ic">' + (x.state === 'done' ? '✓' : x.state === 'active' ? '●' : '○') + '</span><span class="tx"><b>' + esc(x.label) + '</b><span>' + esc(x.detail) + '</span></span></li>').join('');
   const pc = $('#ytProcText'); pc.textContent = usable ? '✓ Using your video file: ' + f.name + ' (' + fmtSize(f.size) + ').' : 'Needs the video as a file. A link alone cannot be processed.';
@@ -1064,11 +1067,12 @@ function syncSource() {
   $('#ytChoose').classList.toggle('hidden', usable);                                   // the prominent "Choose" lives with the link until a file is chosen; then "Replace file" takes over
   $('#pickBtn').classList.toggle('hidden', usable || !!st.yt);
   $('#fileCard').classList.toggle('hidden', !f);
-  for (const id of ['#pickBtn', '#ytChoose', '#btnReplace']) $(id).disabled = busy;
+  for (const id of ['#pickBtn', '#ytChoose', '#btnReplace', '#urlChoose']) $(id).disabled = busy;
+  $('#urlGo').disabled = busy;
   $('#makeHint').classList.toggle('hidden', usable);
   $('#btnMake').disabled = !usable || busy; $('#btnRun').disabled = !usable || busy;
 }
-function setFileMeta(file, extra) { $('#fileMeta').textContent = fmtSize(file.size) + (extra ? ' · ' + extra : ''); }
+function setFileMeta(file, extra) { $('#fileMeta').textContent = fmtSize(file.size) + (st.urlFile === file && st.urlInfo ? ' · downloaded from ' + st.urlInfo.host : '') + (extra ? ' · ' + extra : ''); }
 function showFileWarn(level, text) { const w = $('#fileWarn'); w.textContent = text || ''; w.className = 'banner ' + (level === 'block' || level === 'bad' ? 'bad' : 'warn') + (text ? '' : ' hidden'); }
 function openPicker() { if (st.running || st.exporting) return; const f = $('#file'); try { $('#fileBlock').scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } catch (_) { /* optional */ } f.click(); }
 function onFileChosen() {
@@ -1085,14 +1089,29 @@ async function checkReadable(file) {
 function renderGuide() {
   $('#guideBody').innerHTML = GUIDE.map((g) => '<h4>' + esc(g.title) + '</h4><' + (g.id === 'app' ? 'ul' : 'ol') + '>' + g.steps.map((x) => '<li>' + esc(x) + '</li>').join('') + '</' + (g.id === 'app' ? 'ul' : 'ol') + '>' + (g.note ? '<p class="gn">' + esc(g.note) + '</p>' : '')).join('');
 }
+function urlProgressHide() { $('#urlProg').classList.add('hidden'); $('#urlCancel').classList.add('hidden'); }
+function renderUrlPanel(d) {
+  const panel = $('#urlPanel'), show = d.state === 'ready' || d.state === 'needs-setup' || d.state === 'unavailable';
+  panel.classList.toggle('hidden', !show);
+  $('#urlDirect').classList.toggle('hidden', d.state !== 'ready'); $('#urlNotice').classList.toggle('hidden', d.state !== 'needs-setup' && d.state !== 'unavailable');
+  $('#urlError').classList.add('hidden'); urlProgressHide(); $('#urlGo').textContent = '⬇ Get the video and MAKE SHORTS';
+  if (!show) return;
+  if (d.state === 'ready') { $('#urlChip').textContent = 'Direct link'; $('#urlTitle').textContent = d.name; $('#urlMeta').textContent = d.host + ' · .' + d.ext; return; }
+  $('#urlChip').textContent = d.state === 'needs-setup' ? 'Needs setup' : 'Not possible'; $('#urlTitle').textContent = d.title.replace(' link recognised', ''); $('#urlMeta').textContent = '';
+  $('#urlNoticeText').textContent = d.detail + ' Choose the video file instead; MAKE SHORTS then works exactly as usual.';
+  $('#urlNeeds').innerHTML = (d.needs || []).length ? '<li><b>What it would take:</b></li>' + d.needs.map((t) => '<li>' + esc(t) + '</li>').join('') : '';
+}
 function renderLink() {
-  const text = $('#ytUrl').value, parsed = text.trim() ? parseYouTubeUrl(text) : null;
+  const text = $('#ytUrl').value, lk = resolveLink(text, { allowHttp: location.protocol === 'http:' }), d = describeLink(lk);
+  const parsed = lk.adapter && lk.adapter.id === 'youtube' ? lk.match : null;
   st.yt = parsed && parsed.ok ? parsed : null;
+  st.url = d.state === 'ready' ? lk.match : null;
   $('#ytClear').classList.toggle('hidden', !text);
   const stat = $('#ytStatus'), panel = $('#ytPanel');
-  closePreview();
-  if (!parsed) { stat.textContent = ''; stat.className = 'ytstatus'; panel.classList.add('hidden'); syncSource(); return; }
-  if (!parsed.ok) { stat.textContent = parsed.message; stat.className = 'ytstatus bad-t'; panel.classList.add('hidden'); syncSource(); return; }
+  closePreview(); if (!st.fetching) renderUrlPanel(d);
+  if (d.state === 'empty') { stat.textContent = ''; stat.className = 'ytstatus'; panel.classList.add('hidden'); syncSource(); return; }
+  if (d.state === 'invalid') { stat.textContent = d.message; stat.className = 'ytstatus bad-t'; panel.classList.add('hidden'); syncSource(); return; }
+  if (d.state !== 'preview-only') { stat.textContent = d.state === 'ready' ? '✓ Direct video link recognised' : d.title; stat.className = d.state === 'ready' ? 'ytstatus ok-t' : 'ytstatus'; panel.classList.add('hidden'); syncSource(); return; }
   const hadLink = panel.classList.contains('hidden') === false; const res = resolveSource(parsed);
   stat.textContent = '✓ ' + res.headline; stat.className = 'ytstatus ok-t';
   $('#ytIdText').textContent = 'Video ID ' + parsed.id;
@@ -1112,12 +1131,42 @@ function toggleLinkPreview() {
   f.src = st.yt.embedUrl; f.title = 'YouTube preview (playback only)'; f.allow = 'encrypted-media; picture-in-picture; fullscreen'; f.allowFullscreen = true; f.referrerPolicy = 'strict-origin-when-cross-origin'; f.loading = 'lazy';
   box.appendChild(f); box.classList.remove('hidden'); $('#ytPreviewBtn').textContent = '■ Close preview';
 }
+/* DIRECT LINK → real video bytes → the same File the file chooser would give → MAKE SHORTS (provider adapter 'direct'; see providers.js / download.js) */
+async function getFromUrl(andMake) {
+  if (!st.url || st.running || st.exporting || st.fetching) return;
+  const target = st.url, adapter = resolveLink($('#ytUrl').value, { allowHttp: location.protocol === 'http:' }).adapter;      // fixed now: the box may be edited while downloading
+  const ctl = new AbortController(); st.fetching = ctl; syncSource();
+  const lab = $('#urlProgLabel'), pct = $('#urlProgPct'), fill = $('#urlProgFill');
+  $('#urlError').classList.add('hidden'); $('#urlProg').classList.remove('hidden'); $('#urlCancel').classList.remove('hidden'); $('#urlGo').classList.add('hidden');
+  lab.textContent = 'Contacting ' + target.host + ' …'; pct.textContent = ''; fill.style.width = '0%';
+  const t0 = Date.now(); let r;
+  try {
+    r = await adapter.access(target, {
+      signal: ctl.signal, maxBytes: FETCH_MAX_BYTES,
+      onProgress: (p) => { const known = p.fraction !== null; lab.textContent = 'Downloading ' + fmtSize(p.received) + (p.total ? ' of ' + fmtSize(p.total) : ' (size not announced)'); pct.textContent = known ? Math.floor(p.fraction * 100) + '%' : ''; fill.style.width = (known ? p.fraction * 100 : 0) + '%'; }
+    });
+  } catch (e) { r = { ok: false, code: 'error', message: 'The download failed unexpectedly: ' + msg(e) + '. Choose the video file instead.' }; }
+  st.fetching = null; urlProgressHide(); $('#urlGo').classList.remove('hidden');
+  if (!r.ok) {
+    syncSource();
+    if (r.code === 'cancelled') { $('#urlGo').textContent = '⬇ Get the video and MAKE SHORTS'; return; }
+    const er = $('#urlError'); er.textContent = r.message; er.classList.remove('hidden'); $('#urlGo').textContent = '⟳ Try again'; addLog('URL download failed (' + r.code + ')'); return;
+  }
+  st.urlFile = r.file; st.urlInfo = { host: r.host || target.host, name: r.file.name, bytes: r.bytes, seconds: r.seconds };
+  try { $('#file').value = ''; } catch (_) { /* optional */ }
+  $('#urlGo').textContent = '⬇ Get the video again';
+  onFileChosen();
+  addLog('URL download done: ' + r.file.name + ' · ' + fmtSize(r.bytes) + ' · ' + r.seconds.toFixed(1) + ' s');
+  if (andMake && fileLevel() !== 'block') await startMake();
+}
 function bootLink() {
   const u = $('#ytUrl');
   ['input', 'change'].forEach((ev) => u.addEventListener(ev, renderLink));
   $('#ytClear').addEventListener('click', () => { u.value = ''; renderLink(); u.focus(); });
   $('#ytPreviewBtn').addEventListener('click', toggleLinkPreview);
-  ['#ytChoose', '#pickBtn', '#btnReplace'].forEach((id) => $(id).addEventListener('click', openPicker));
+  ['#ytChoose', '#pickBtn', '#btnReplace', '#urlChoose'].forEach((id) => $(id).addEventListener('click', openPicker));
+  $('#urlGo').addEventListener('click', () => getFromUrl(true));
+  $('#urlCancel').addEventListener('click', () => { if (st.fetching) st.fetching.abort(); });
   renderGuide();
   renderLink();
 }
@@ -1125,7 +1174,7 @@ function boot() {
   buildSteps();
   bootLink();
   $('#model').innerHTML = Object.entries(MODELS).map(([k, v]) => '<option value="' + k + '"' + (k === 'base.en' ? ' selected' : '') + '>' + esc(v.label) + '</option>').join('');
-  $('#file').addEventListener('change', onFileChosen);
+  $('#file').addEventListener('change', () => { st.urlFile = null; st.urlInfo = null; onFileChosen(); });
   $('#lenSec').addEventListener('input', () => { st.lenTouched = true; });
   $('#btnRun').addEventListener('click', () => start({}));
   $('#btnMake').addEventListener('click', startMake);

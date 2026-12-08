@@ -265,9 +265,9 @@ test('MAKE SHORTS: "Share / Save all" appears only when the browser can share fi
   assert.deepEqual(errors, []); await ctx.close();
 });
 
-test('MAKE SHORTS: the page asks no ownership or permission questions, says a web link cannot be fetched, and keeps the old controls under Advanced', async () => {
+test('MAKE SHORTS: the page asks no ownership or permission questions, says page links cannot be fetched, and keeps the old controls under Advanced', async () => {
   const html = await (await fetch(base + 'index.html')).text();
-  assert.ok(!/<details id="advanced"[^>]* open/.test(html), 'Advanced settings are closed by default'); assert.match(html, /id="btnMake"/); assert.match(html, /cannot fetch a video from a web link/);
+  assert.ok(!/<details id="advanced"[^>]* open/.test(html), 'Advanced settings are closed by default'); assert.match(html, /id="btnMake"/); assert.match(html, /Page links from YouTube, TikTok and similar sites cannot be fetched/);
   assert.ok(!/do you own|i own|have permission|confirm (that )?you|rights to/i.test(html), 'no ownership / permission wording');
   assert.match(html, /id="btnRun"/); assert.match(html, /id="numClips"/); assert.match(html, /id="useYamnet"/);
 });
@@ -297,7 +297,7 @@ test('YOUTUBE LINK: a valid link is recognised, explained honestly, and makes no
 test('YOUTUBE LINK: unsupported links are explained in red, show no panel, and never block the file route', async () => {
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
   const { page, errors } = await newPage(ctx, { source: speechySrc }); const dialogs = noDialogs(page);
-  const cases = [['https://www.youtube.com/playlist?list=PL1', /playlist/i], ['https://www.youtube.com/@creator', /channel/i], ['https://vimeo.com/123', /Only YouTube/i], ['hello there', /does not look like a link/i], ['https://www.youtube.com/watch?v=short', /not valid/i], ['https://youtube.com.evil.com/watch?v=' + YID, /Only YouTube/i]];
+  const cases = [['https://www.youtube.com/playlist?list=PL1', /playlist/i], ['https://www.youtube.com/@creator', /channel/i], ['hello there', /does not look like a link/i], ['https://www.youtube.com/watch?v=short', /not valid/i], ['https://youtube.com.evil.com/watch?v=' + YID, /does not look like a link to a video file/i]];
   for (const [text, re] of cases) {
     await paste(page, text);
     assert.equal(await page.isVisible('#ytPanel'), false, text); const m = await page.textContent('#ytStatus'); assert.match(m, re, text);
@@ -347,7 +347,7 @@ test('YOUTUBE LINK → MAKE SHORTS, end to end: link pasted, file chosen, the ex
   const it = await mkItems(page); assert.ok(it.length >= 1 && it.every((x) => x.state === 'done' && x.tier === 'strong'), JSON.stringify(it.map((x) => x.state)));
   for (const x of it) { const f = join(work, 'yt_' + x.id + '.mp4'); writeFileSync(f, await blobBytes(page, x.url)); const v = ffprobe(f).streams.find((s) => s.codec_type === 'video'); assert.equal(v.width, 720); assert.equal(v.height, 1280); assert.ok(x.caps.lines > 0, 'captions burned in'); }
   const rep = await page.inputValue('#report');
-  assert.match(rep, /highlights-v8-sourcehandoff/); assert.match(rep, new RegExp('YOUTUBE LINK: video ID ' + YID + ' \\(watch, link starts at 0:12\\)')); assert.match(rep, /nothing was fetched from YouTube/); assert.match(rep, /local file export_test_source|local file speechy\.webm/);
+  assert.match(rep, /highlights-v9-urlengine/); assert.match(rep, new RegExp('YOUTUBE LINK: video ID ' + YID + ' \\(watch, link starts at 0:12\\)')); assert.match(rep, /nothing was fetched from YouTube/); assert.match(rep, /local file export_test_source|local file speechy\.webm/);
   assert.match(rep, /SOURCE: speechy\.webm/, 'the processed video is the chosen file'); assert.match(rep, /SHORTS RESULT: \d+ of \d+ made/);
   assert.deepEqual(ext, [], 'the whole run made no request to YouTube, Google or anyone else: ' + JSON.stringify(ext));
   assert.deepEqual(dialogs, [], 'no ownership or permission questions'); assert.deepEqual(errors, []); await ctx.close();
@@ -460,6 +460,107 @@ test('SOURCE: iPhone layout: nothing wider than the screen at 320, 375, 390 and 
   }
 });
 
+// ---- URL ENGINE tests: a second origin plays "the website that hosts the video" (cross-origin, so the browser's CORS rule is real) ----
+const hits = []; const SPEECHY = readFileSync(speechySrc);
+const host2 = http.createServer((req, res) => {
+  const u = req.url.split('?')[0]; hits.push({ url: u, headers: req.headers });
+  const ACAO = { 'access-control-allow-origin': '*' };
+  if (u === '/cors/talk.webm') { res.writeHead(200, { ...ACAO, 'content-type': 'video/webm', 'content-length': SPEECHY.length }); return res.end(SPEECHY); }
+  if (u === '/nocors/talk.webm') { res.writeHead(200, { 'content-type': 'video/webm', 'content-length': SPEECHY.length }); return res.end(SPEECHY); }
+  if (u === '/cors/missing.mp4') { res.writeHead(404, ACAO); return res.end('nf'); }
+  if (u === '/cors/locked.mp4') { res.writeHead(403, ACAO); return res.end('no'); }
+  if (u === '/cors/page.mp4') { res.writeHead(200, { ...ACAO, 'content-type': 'text/html' }); return res.end('<html>hello</html>'); }
+  if (u === '/cors/fake.mp4') { res.writeHead(200, { ...ACAO, 'content-type': 'video/mp4' }); return res.end(Buffer.from('this is not a video at all, just text pretending')); }
+  if (u === '/cors/huge.mp4') { res.writeHead(200, { ...ACAO, 'content-type': 'video/mp4', 'content-length': String(400 * 1048576) }); return res.end(Buffer.from([0, 0, 0, 32, 0x66, 0x74, 0x79, 0x70])); }
+  if (u === '/cors/slow.webm') { res.writeHead(200, { ...ACAO, 'content-type': 'video/webm', 'content-length': SPEECHY.length }); let off = 0; const iv = setInterval(() => { if (off >= SPEECHY.length) { clearInterval(iv); return res.end(); } res.write(SPEECHY.subarray(off, off += 20000)); }, 10); res.on('close', () => { clearInterval(iv); hits.push({ url: 'CLOSED', headers: {} }); }); return; }
+  res.writeHead(404); res.end();
+});
+await new Promise((r) => host2.listen(0, '127.0.0.1', r));
+const H2 = 'http://127.0.0.1:' + host2.address().port;
+const ext2 = () => hits.filter((h) => h.url !== 'CLOSED').length;
+
+test('URL → SHORTS, end to end: paste a direct video link, the page downloads the real bytes, and the existing engine makes captioned 9:16 Shorts', async () => {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const { page, errors } = await newPage(ctx, { source: speechySrc }); const dialogs = noDialogs(page); hits.length = 0;
+  await paste(page, H2 + '/cors/talk.webm');
+  assert.equal(await page.isVisible('#urlPanel'), true); assert.equal(await page.textContent('#urlChip'), 'Direct link'); assert.match(await page.textContent('#urlMeta'), /127\.0\.0\.1 · \.webm/); assert.equal(await page.isVisible('#ytPanel'), false);
+  assert.equal(ext2(), 0, 'pasting only recognises the link; nothing is requested yet'); assert.equal(await page.isDisabled('#btnMake'), true);
+  await page.click('#urlGo');
+  await page.waitForFunction(() => /Downloading|Contacting/.test(document.querySelector('#urlProgLabel').textContent) || document.querySelector('#urlProg').classList.contains('hidden'), null, { timeout: 15000 });
+  await mkWaitResult(page); await mkWaitFinished(page);
+  assert.equal(await page.textContent('#fileName'), 'talk.webm'); assert.match(await page.textContent('#fileMeta'), /4\.\d MB · downloaded from 127\.0\.0\.1/);
+  const it = await mkItems(page); assert.ok(it.length >= 1 && it.every((x) => x.state === 'done'), JSON.stringify(it.map((x) => x.state)));
+  for (const x of it) { const f = join(work, 'url_' + x.id + '.mp4'); writeFileSync(f, await blobBytes(page, x.url)); const v = ffprobe(f).streams.find((s) => s.codec_type === 'video'); assert.equal(v.width, 720); assert.equal(v.height, 1280); assert.ok(x.caps.lines > 0, 'captions burned in'); }
+  const rep = await page.inputValue('#report');
+  assert.match(rep, /URL SOURCE: direct video link · host 127\.0\.0\.1 · file talk\.webm · downloaded 4\.\d MB/); assert.match(rep, /SOURCE: talk\.webm/); assert.match(rep, /SHORTS RESULT: \d+ of \d+ made/); assert.match(rep, /highlights-v9-urlengine/);
+  const h = hits.filter((x) => x.url === '/cors/talk.webm'); assert.equal(h.length, 1, 'one request for the file'); assert.equal(h[0].headers.cookie, undefined, 'no cookies'); assert.equal(h[0].headers.referer, undefined, 'no referrer'); assert.equal(h[0].headers.authorization, undefined); assert.equal(h[0].headers['sec-fetch-mode'], 'cors');
+  assert.deepEqual(dialogs, [], 'no ownership or permission questions'); assert.deepEqual(errors, []); await ctx.close();
+});
+
+test('URL: a host that does not allow browser access (no CORS) is explained plainly, nothing runs, and the file route still works', async () => {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const { page, errors } = await newPage(ctx, { source: speechySrc }); hits.length = 0;
+  await paste(page, H2 + '/nocors/talk.webm'); await page.click('#urlGo');
+  await page.waitForFunction(() => !document.querySelector('#urlError').classList.contains('hidden'), null, { timeout: 15000 });
+  const m = await page.textContent('#urlError'); assert.match(m, /does not allow other web pages/); assert.match(m, /does not work around it/); assert.match(m, /Choose the video file instead/);
+  assert.equal(await page.textContent('#urlGo'), '⟳ Try again'); assert.equal(await page.isVisible('#urlProg'), false); assert.equal(await page.isVisible('#fileCard'), false); assert.equal(await page.isDisabled('#btnMake'), true);
+  assert.equal(await page.evaluate(() => !window.__highlightsTest.run), true, 'no run was started');
+  await page.setInputFiles('#file', speechySrc); assert.equal(await page.isDisabled('#btnMake'), false, 'the file route works after a refusal');
+  assert.deepEqual(errors.filter((e) => !/CORS|Failed to load resource|blocked by/i.test(e)), []); await ctx.close();
+});
+
+test('URL: 404, locked, web-page, fake-video and too-large links each get their own message and keep nothing', async () => {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const { page, errors } = await newPage(ctx, { source: speechySrc });
+  const cases = [['/cors/missing.mp4', /does not exist \(HTTP 404\)/], ['/cors/locked.mp4', /refused the request \(HTTP 403\)[\s\S]*does not log in to websites or bypass access controls/], ['/cors/page.mp4', /opens a web page, not a video file/], ['/cors/fake.mp4', /does not look like a video/], ['/cors/huge.mp4', /more than the 300\.0 MB/]];
+  for (const [path, re] of cases) {
+    await paste(page, H2 + path); await page.click('#urlGo');
+    await page.waitForFunction(() => !document.querySelector('#urlError').classList.contains('hidden'), null, { timeout: 15000 });
+    assert.match(await page.textContent('#urlError'), re, path); assert.equal(await page.isVisible('#fileCard'), false, path + ' kept nothing'); assert.equal(await page.isDisabled('#btnMake'), true, path);
+    await page.waitForFunction(() => !document.querySelector('#urlGo').classList.contains('hidden'), null, { timeout: 5000 });
+  }
+  assert.deepEqual(errors.filter((e) => !/Failed to load resource|status of/i.test(e)), []); await ctx.close();
+});
+
+test('URL: Cancel stops the download and closes the connection, keeps nothing, and the buttons come back; the controls are locked while it runs', async () => {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const { page, errors } = await newPage(ctx, { source: speechySrc }); hits.length = 0;
+  await paste(page, H2 + '/cors/slow.webm'); await page.click('#urlGo');
+  await page.waitForFunction(() => /Downloading/.test(document.querySelector('#urlProgLabel').textContent) && /\d+%/.test(document.querySelector('#urlProgPct').textContent), null, { timeout: 15000 });
+  assert.equal(await page.isVisible('#urlCancel'), true); assert.equal(await page.isVisible('#urlGo'), false); assert.equal(await page.isDisabled('#btnReplace'), true); assert.equal(await page.isDisabled('#pickBtn'), true); assert.equal(await page.isDisabled('#btnMake'), true);
+  await page.click('#urlCancel');
+  await page.waitForFunction(() => document.querySelector('#urlProg').classList.contains('hidden') && !document.querySelector('#urlGo').classList.contains('hidden'), null, { timeout: 8000 });
+  assert.equal(await page.isVisible('#urlError'), false, 'a cancel is not an error'); assert.equal(await page.isVisible('#fileCard'), false); assert.equal(await page.isDisabled('#pickBtn'), false);
+  await page.waitForTimeout(400); assert.ok(hits.some((h) => h.url === 'CLOSED'), 'the website saw the connection close');
+  assert.deepEqual(errors, []); await ctx.close();
+});
+
+test('URL: a file fetched from a link is replaced by a file you choose, and the page stops calling it a download', async () => {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const { page, errors } = await newPage(ctx, { source: speechySrc });
+  await page.check('#mkReview');                                                      // stop after the analysis so the test stays short
+  await paste(page, H2 + '/cors/talk.webm'); await page.click('#urlGo');
+  await page.waitForFunction(() => /downloaded from/.test(document.querySelector('#fileMeta').textContent), null, { timeout: 20000 });
+  const other = join(work, 'my_own.webm'); copyFileSync(speechySrc, other);
+  await page.waitForFunction(() => !document.querySelector('#btnReplace').disabled, null, { timeout: 120000 });
+  await page.setInputFiles('#file', other);
+  assert.equal(await page.textContent('#fileName'), 'my_own.webm'); assert.ok(!/downloaded from/.test(await page.textContent('#fileMeta')));
+  assert.deepEqual(errors, []); await ctx.close();
+});
+
+test('URL: provider links that cannot supply the video (Vimeo, Drive, TikTok …) are recognised with an honest reason, request nothing, and offer the file', async () => {
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const { page, errors } = await newPage(ctx, { source: speechySrc }); hits.length = 0; const seen = extHosts(page);
+  await paste(page, 'https://vimeo.com/123456789');
+  assert.equal(await page.isVisible('#urlPanel'), true); assert.equal(await page.textContent('#urlChip'), 'Needs setup'); assert.match(await page.textContent('#urlTitle'), /Vimeo \(video 123456789\)/);
+  const t = await page.textContent('#urlNoticeText'); assert.match(t, /video_files/); assert.match(t, /do not belong in browser code/); assert.match(t, /Choose the video file instead/);
+  assert.match(await page.textContent('#urlNeeds'), /developer app/); assert.equal(await page.isVisible('#urlGo'), false, 'no fake "get video" button'); assert.equal(await page.isVisible('#urlDirect'), false);
+  await paste(page, 'https://www.tiktok.com/@someone/video/7123456789012345678'); assert.equal(await page.textContent('#urlChip'), 'Not possible'); assert.match(await page.textContent('#urlNoticeText'), /no documented, permitted way/);
+  await paste(page, 'https://drive.google.com/file/d/abcDEF123/view'); assert.equal(await page.textContent('#urlChip'), 'Needs setup'); assert.match(await page.textContent('#urlNoticeText'), /sign in to Google/);
+  const [fc] = await Promise.all([page.waitForEvent('filechooser'), page.click('#urlChoose')]); await fc.setFiles(speechySrc); assert.equal(await page.isDisabled('#btnMake'), false);
+  assert.equal(ext2(), 0, 'nothing was requested from any website'); assert.deepEqual(seen, [], 'no request left the page for any provider link'); assert.deepEqual(errors, []); await ctx.close();
+});
+
 test('MAKE SHORTS without any link behaves as before and the report has no YouTube line', async () => {
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
   const { page, errors } = await newPage(ctx, { source: speechySrc });
@@ -468,4 +569,4 @@ test('MAKE SHORTS without any link behaves as before and the report has no YouTu
   assert.deepEqual(errors, []); await ctx.close();
 });
 
-test.after(async () => { await browser.close(); server.close(); });
+test.after(async () => { await browser.close(); server.close(); host2.closeAllConnections?.(); host2.close(); });

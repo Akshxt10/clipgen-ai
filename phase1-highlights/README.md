@@ -222,3 +222,26 @@ The top card is now one flow: an optional YouTube link, then the video file, the
 - **iPhone layout:** 44 px tap targets, nothing wider than the screen at 320/375/390/768 px (tested in headless Chromium, not on a phone).
 
 **Not yet verified on a real iPhone:** the layout and tap sizes on the actual device, the Files picker from Choose/Replace, the hidden file input in Safari, whether the preview player shows the title, the large-file warning with a real 500 MB+ video, and the iCloud "cannot read" message.
+
+## URL providers (paste a link → real video bytes → MAKE SHORTS)
+
+`providers.js` is a small adapter registry: each adapter recognises a link, validates it and says what ClipGen can honestly do with it (`ready`, `preview-only`, `needs-setup`, `unavailable`). Only a **direct video-file link** is `ready`; its `access` step is `download.js`, which downloads the file in the browser and returns a `File` for the existing MAKE SHORTS engine (unchanged).
+
+**Direct link flow:** paste `https://…/video.mp4` (also .mov, .m4v, .webm, .mkv) → "Direct link" card → "Get the video and MAKE SHORTS" → progress (size, percentage) with Cancel → the file appears in the file card ("downloaded from host") → the normal MAKE SHORTS run. If you tick "review first", it stops after the analysis as usual.
+
+**What the download does:** one plain GET, no cookies, no login, no referrer, no custom headers; read as a stream; cancellable; capped at 300 MB (the whole file is held in the phone's memory while it downloads; larger files are untested); checked by the file's own first bytes (MP4/MOV/WebM/MKV signature), not by what the server claims; web pages, fake videos, empty files and oversized files are refused and nothing is kept. If the website does not send CORS headers the browser refuses the read: the page says so and offers the file route. It never uses a proxy or any workaround, and never tries another address.
+
+**Provider research (December 2026; documentation read, hosts not reachable from the build sandbox, so no real host was tested):**
+
+| Provider | Real bytes? | What it needs | Status here |
+|---|---|---|---|
+| Direct MP4/MOV/WebM URL | yes (the link is the file) | host must send CORS headers; no key, no OAuth, no cost | **ready** |
+| Vimeo API | yes: `download` links (24 h) and `files` links, both redirects to Vimeo's CDN | developer app + token with public, private and video_files scopes; Vimeo's help says tokens do not belong in browser code; free members cannot enable downloads; the docs read say nothing on other people's videos or CORS | needs-setup (not built, untestable here) |
+| Google Drive API | yes (`alt=media`) | OAuth scope such as drive.readonly (restricted scope); the docs read do not say an API key alone works | needs-setup |
+| Dropbox / OneDrive | probably | sign-in through an app registered for ClipGen; not verified in detail | needs-setup |
+| YouTube | no (embed plays only; Data API is metadata; downloading is prohibited by the developer policies) | — | preview-only |
+| TikTok, Instagram, Facebook, X, Twitch, Dailymotion | no documented, permitted route from a post link (from knowledge, not re-verified today) | — | unavailable |
+
+No secrets are in the page, and none are needed for the direct route. A Vimeo token would have to live outside the page (for example in a small free server such as a Cloudflare Worker); that needs your account setup and a real token to test, so it is not included.
+
+**Not yet verified:** which real websites send CORS headers for their video files (the deciding factor), the download on an iPhone over mobile data/Wi-Fi, memory use at 100–300 MB in Safari, and the speed of the whole link → Shorts run.

@@ -10,15 +10,15 @@
 <body>
 <main>
   <h1>ClipGen AI · Make Shorts</h1>
-  <p class="sub">Choose a video file, tap <b>MAKE SHORTS</b>. The page listens to the speech on this phone, picks the best complete moments, and makes vertical 9:16 videos with the words burned in as captions. If nothing good is found it says so and makes nothing. Nothing is uploaded.</p>
+  <p class="sub">Paste a direct video-file link or choose a video file, then tap <b>MAKE SHORTS</b>. The page listens to the speech on this phone, picks the best complete moments, and makes vertical 9:16 videos with the words burned in as captions. If nothing good is found it says so and makes nothing. Nothing is uploaded.</p>
 
   <div id="crashBanner" class="banner bad hidden"></div>
 
   <section class="card">
     <h2>1 · Get your video, then tap MAKE SHORTS</h2>
     <div class="ytbox" id="ytBox">
-      <label for="ytUrl">YouTube link <span class="opt">(optional)</span></label>
-      <div class="ytfield"><input id="ytUrl" type="text" inputmode="url" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Paste a YouTube link"><button id="ytClear" class="ytx hidden" type="button" aria-label="Clear the link">✕</button></div>
+      <label for="ytUrl">Video link <span class="opt">(optional)</span></label>
+      <div class="ytfield"><input id="ytUrl" type="text" inputmode="url" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Paste a video link"><button id="ytClear" class="ytx hidden" type="button" aria-label="Clear the link">✕</button></div>
       <p id="ytStatus" class="ytstatus" role="status" aria-live="polite"></p>
       <div id="ytPanel" class="ytpanel hidden">
         <div class="ytid"><span class="ytchip">YouTube</span><b id="ytIdText"></b><span id="ytMeta" class="ytmeta"></span></div>
@@ -36,6 +36,22 @@
       </div>
     </div>
 
+    <div id="urlPanel" class="ytpanel hidden">
+      <div class="ytid"><span class="ytchip" id="urlChip">Video link</span><b id="urlTitle"></b><span id="urlMeta" class="ytmeta"></span></div>
+      <div id="urlDirect" class="hidden">
+        <p class="note">ClipGen will download this file straight from the website, on this phone, then make Shorts from it. It works only if the website allows web pages to read its files. Nothing is uploaded.</p>
+        <button id="urlGo" class="btn big" type="button">⬇ Get the video and MAKE SHORTS</button>
+        <button id="urlCancel" class="btn danger hidden" type="button">■ Cancel download</button>
+        <div id="urlProg" class="mkprog hidden"><div class="plabel"><span id="urlProgLabel"></span><span id="urlProgPct"></span></div><div class="bar"><i id="urlProgFill"></i></div></div>
+        <div id="urlError" class="banner bad hidden" role="alert"></div>
+      </div>
+      <div id="urlNotice" class="hidden">
+        <p id="urlNoticeText" class="note"></p>
+        <ul id="urlNeeds" class="yttips"></ul>
+        <button id="urlChoose" class="btn big" type="button">Choose the video file</button>
+      </div>
+    </div>
+
     <div class="fileblock" id="fileBlock">
       <input id="file" type="file" accept="video/*,.mp4,.mov,.m4v,.mkv,.webm" class="vh" tabindex="-1" aria-label="Video file">
       <button id="pickBtn" class="btn big" type="button">Choose video file</button>
@@ -46,7 +62,7 @@
         <button id="btnReplace" class="btn small" type="button">Replace file</button>
       </div>
       <div id="fileWarn" class="banner warn hidden" role="status"></div>
-      <p class="note" id="fileInfo">Tap “Choose Files” (not “Photo Library”) so Safari gets your original file. ClipGen works from a video file on your phone; it cannot fetch a video from a web link.</p>
+      <p class="note" id="fileInfo">Tap “Choose Files” (not “Photo Library”) so Safari gets your original file. You can also paste a direct link to a video file (it ends in .mp4, .mov or .webm) above. Page links from YouTube, TikTok and similar sites cannot be fetched: choose the video file for those.</p>
       <details id="guide"><summary>How to get a video file</summary><div id="guideBody"></div></details>
     </div>
     <div class="make" id="makeBox">
